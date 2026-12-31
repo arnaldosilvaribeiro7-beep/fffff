@@ -3,12 +3,13 @@ package com.luminacam.app.processing
 import android.content.SharedPreferences
 
 /**
- * Configuração de fotografia computacional, HDR Scape (Snapseed) e Super-Resolução neural do LuminaCam.
+ * Configuração interna de fotografia computacional, HDR Scape (Snapseed),
+ * Limpeza IA de captura única (Real-ESRGAN-x4plus + NAFNet-SIDD-width32) e visor do LuminaCam.
  */
 data class AdvancedCompPhotoConfig(
-    // Otimização óptica de cena (sem dependência do MobileNetV4 removido)
+    // Otimização óptica de cena (métricas clássicas, sem MobileNetV4)
     val aiSceneRecognitionEnabled: Boolean = true,
-    // Desfoque de retrato óptico suave (sem dependência do MediaPipe Selfie Multiclass removido)
+    // Desfoque de retrato óptico suave (sem MediaPipe)
     val aiPortraitSegEnabled: Boolean = false,
     val portraitBlurStrength: Float = 0.0f,
     // Super-Resolução (Real-ESRGAN-x4plus ONNX quando instalado + Lanczos4 fallback)
@@ -16,7 +17,11 @@ data class AdvancedCompPhotoConfig(
     val extraResolutionMultiplier: Float = 1.0f,
     val aiDenoisingEnabled: Boolean = true,
     val aiLowLightEnabled: Boolean = false,
-    // HDR Scape inspirado no Snapseed (tone mapping local real em CIE Lab)
+    // Limpeza IA — Processamento avançado de captura única (independente de HDR e multi-quadro)
+    // Fluxo obrigatório: Captura única → Super-Resolução (Real-ESRGAN) → NAFNet → Refinamento → Exportação
+    val aiCleanupEnabled: Boolean = false,
+    val aiCleanupKeepOriginalResolution: Boolean = true,
+    // HDR Scape inspirado no Snapseed (tone mapping local real em CIE Lab — independente de Limpeza IA)
     val hdrScapeEnabled: Boolean = false,
     val hdrScapeStrength: Float = 0.55f,
     val hdrScapeDetail: Float = 0.50f,
@@ -32,17 +37,16 @@ data class AdvancedCompPhotoConfig(
     // HUD Profissional do Visor
     val showFocusPeaking: Boolean = false,
     val showZebraClipping: Boolean = false,
-    // Mantido para compatibilidade com perfis XML antigos
     val showHistogram: Boolean = false,
     // Estilos Fotográficos
     val photographicStyle: PhotographicStyle = PhotographicStyle.NATURAL,
-    val styleIntensity: Float = 1.0f,
-    // Sistema XML
-    val xmlSystemEnabled: Boolean = true,
-    val activeXmlProfileId: String = ""
+    val styleIntensity: Float = 1.0f
 ) {
+    /**
+     * Limpeza IA é estritamente de captura única e nunca força quadros extras ou bracketing.
+     */
     val requiresExtraFrames: Boolean
-        get() = burstFusionEnabled
+        get() = burstFusionEnabled && !aiCleanupEnabled
 
     val hasAnyActiveFeature: Boolean
         get() = aiSceneRecognitionEnabled ||
@@ -50,6 +54,7 @@ data class AdvancedCompPhotoConfig(
             aiSuperResEnabled ||
             aiDenoisingEnabled ||
             aiLowLightEnabled ||
+            aiCleanupEnabled ||
             hdrScapeEnabled ||
             burstFusionEnabled ||
             adaptiveSharpeningEnabled ||
@@ -72,6 +77,8 @@ data class AdvancedCompPhotoConfig(
         private const val KEY_EXTRA_RES_MULT = "adv_extra_res_mult"
         private const val KEY_AI_DENOISE = "adv_ai_denoise"
         private const val KEY_AI_LOW_LIGHT = "adv_night_mode"
+        private const val KEY_AI_CLEANUP_ENABLED = "adv_ai_cleanup_enabled"
+        private const val KEY_AI_CLEANUP_KEEP_ORIGINAL = "adv_ai_cleanup_keep_original"
         private const val KEY_HDR_SCAPE_ENABLED = "adv_hdr_scape_enabled"
         private const val KEY_HDR_SCAPE_STRENGTH = "adv_hdr_scape_strength"
         private const val KEY_HDR_SCAPE_DETAIL = "adv_hdr_scape_detail"
@@ -86,8 +93,6 @@ data class AdvancedCompPhotoConfig(
         private const val KEY_SHOW_ZEBRA = "adv_show_zebra"
         private const val KEY_PHOTO_STYLE = "adv_photo_style"
         private const val KEY_STYLE_INT = "adv_style_int"
-        private const val KEY_XML_ENABLED = "adv_xml_enabled"
-        private const val KEY_XML_PROFILE_ID = "adv_xml_profile_id"
 
         fun load(prefs: SharedPreferences): AdvancedCompPhotoConfig {
             val styleName = prefs.getString(KEY_PHOTO_STYLE, PhotographicStyle.NATURAL.name)
@@ -99,6 +104,8 @@ data class AdvancedCompPhotoConfig(
                 extraResolutionMultiplier = prefs.getFloat(KEY_EXTRA_RES_MULT, 1.0f).coerceIn(1.0f, 4.0f),
                 aiDenoisingEnabled = prefs.getBoolean(KEY_AI_DENOISE, true),
                 aiLowLightEnabled = prefs.getBoolean(KEY_AI_LOW_LIGHT, false),
+                aiCleanupEnabled = prefs.getBoolean(KEY_AI_CLEANUP_ENABLED, false),
+                aiCleanupKeepOriginalResolution = prefs.getBoolean(KEY_AI_CLEANUP_KEEP_ORIGINAL, true),
                 hdrScapeEnabled = prefs.getBoolean(KEY_HDR_SCAPE_ENABLED, false),
                 hdrScapeStrength = prefs.getFloat(KEY_HDR_SCAPE_STRENGTH, 0.55f).coerceIn(0f, 1f),
                 hdrScapeDetail = prefs.getFloat(KEY_HDR_SCAPE_DETAIL, 0.50f).coerceIn(0f, 1f),
@@ -113,9 +120,7 @@ data class AdvancedCompPhotoConfig(
                 showZebraClipping = prefs.getBoolean(KEY_SHOW_ZEBRA, false),
                 showHistogram = false,
                 photographicStyle = PhotographicStyle.entries.firstOrNull { it.name == styleName } ?: PhotographicStyle.NATURAL,
-                styleIntensity = prefs.getFloat(KEY_STYLE_INT, 1.0f).coerceIn(0f, 1.5f),
-                xmlSystemEnabled = prefs.getBoolean(KEY_XML_ENABLED, true),
-                activeXmlProfileId = prefs.getString(KEY_XML_PROFILE_ID, "").orEmpty()
+                styleIntensity = prefs.getFloat(KEY_STYLE_INT, 1.0f).coerceIn(0f, 1.5f)
             )
         }
 
@@ -128,6 +133,8 @@ data class AdvancedCompPhotoConfig(
                 .putFloat(KEY_EXTRA_RES_MULT, config.extraResolutionMultiplier.coerceIn(1.0f, 4.0f))
                 .putBoolean(KEY_AI_DENOISE, config.aiDenoisingEnabled)
                 .putBoolean(KEY_AI_LOW_LIGHT, config.aiLowLightEnabled)
+                .putBoolean(KEY_AI_CLEANUP_ENABLED, config.aiCleanupEnabled)
+                .putBoolean(KEY_AI_CLEANUP_KEEP_ORIGINAL, config.aiCleanupKeepOriginalResolution)
                 .putBoolean(KEY_HDR_SCAPE_ENABLED, config.hdrScapeEnabled)
                 .putFloat(KEY_HDR_SCAPE_STRENGTH, config.hdrScapeStrength.coerceIn(0f, 1f))
                 .putFloat(KEY_HDR_SCAPE_DETAIL, config.hdrScapeDetail.coerceIn(0f, 1f))
@@ -142,8 +149,6 @@ data class AdvancedCompPhotoConfig(
                 .putBoolean(KEY_SHOW_ZEBRA, config.showZebraClipping)
                 .putString(KEY_PHOTO_STYLE, config.photographicStyle.name)
                 .putFloat(KEY_STYLE_INT, config.styleIntensity.coerceIn(0f, 1.5f))
-                .putBoolean(KEY_XML_ENABLED, config.xmlSystemEnabled)
-                .putString(KEY_XML_PROFILE_ID, config.activeXmlProfileId)
                 .apply()
         }
     }

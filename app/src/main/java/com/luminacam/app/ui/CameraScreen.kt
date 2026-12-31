@@ -77,9 +77,14 @@ import com.luminacam.app.ai.NeuralModelSpec
 import com.luminacam.app.ai.OnDeviceAiEngine
 import com.luminacam.app.camera.CameraCapabilities
 import com.luminacam.app.camera.CameraController
+import com.luminacam.app.camera.CameraHardwareFeedback
+import com.luminacam.app.camera.CameraSettingsState
+import com.luminacam.app.camera.ExposureControlMode
+import com.luminacam.app.camera.FocusControlMode
 import com.luminacam.app.camera.HorizonSensor
 import com.luminacam.app.camera.RootCameraStatus
 import com.luminacam.app.camera.RootCameraTuner
+import com.luminacam.app.camera.WhiteBalanceControlMode
 import com.luminacam.app.model.AspectRatioMode
 import com.luminacam.app.model.CameraMode
 import com.luminacam.app.model.CameraThemeFilter
@@ -93,7 +98,6 @@ import com.luminacam.app.processing.AdvancedCompPhotoConfig
 import com.luminacam.app.processing.CinematicEffect
 import com.luminacam.app.processing.LibPatcherConfig
 import com.luminacam.app.processing.MultiFramePhotoProcessor
-import com.luminacam.app.processing.XmlProfileManager
 import com.luminacam.app.ui.components.AiCoachSuggestionBar
 import com.luminacam.app.ui.components.CameraModeSelectorRow
 import com.luminacam.app.ui.components.CameraTopBar
@@ -190,18 +194,9 @@ fun CameraScreen() {
     var libPatcher by remember(useFrontCamera) {
         mutableStateOf(LibPatcherConfig.load(prefs, useFrontCamera))
     }
-    var exposureCompNormalized by remember {
-        mutableFloatStateOf(prefs.getFloat(KEY_EXPOSURE_COMP, 0f))
-    }
-    var manualExposureEnabled by remember {
-        mutableStateOf(prefs.getBoolean(KEY_MANUAL_EXP_ENABLED, false))
-    }
-    var manualIso by remember {
-        mutableIntStateOf(prefs.getInt(KEY_MANUAL_ISO, 400))
-    }
-    var manualShutterMs by remember {
-        mutableFloatStateOf(prefs.getFloat(KEY_MANUAL_SHUTTER_MS, 16f))
-    }
+    // Fonte única de verdade para modo manual/automático, ISO, obturador, EV, AWB lock e foco
+    var cameraSettings by remember { mutableStateOf(CameraSettingsState.load(prefs)) }
+    var hardwareFeedback by remember { mutableStateOf(CameraHardwareFeedback()) }
     var rootCameraEnabled by remember { mutableStateOf(prefs.getBoolean(KEY_ROOT_CAMERA_ENABLED, false)) }
     var rootStatus by remember { mutableStateOf<RootCameraStatus?>(null) }
     var advancedConfig by remember { mutableStateOf(AdvancedCompPhotoConfig.load(prefs)) }
@@ -209,17 +204,24 @@ fun CameraScreen() {
         val aiPrefs = context.getSharedPreferences(PREFS_AI, Context.MODE_PRIVATE)
         mutableStateOf(aiPrefs.getBoolean(KEY_AI_AUTO_DOWNLOAD, false))
     }
-    var xmlProfiles by remember { mutableStateOf(XmlProfileManager.listProfiles(context)) }
     var proTelemetry by remember { mutableStateOf(ProTelemetry()) }
 
-    fun checkSrModelInstalled(): Boolean {
+    fun updateCameraSettings(transform: CameraSettingsState.() -> CameraSettingsState) {
+        val next = cameraSettings.withBump(transform).clampedFor(sensorCaps)
+        cameraSettings = next
+        CameraSettingsState.save(prefs, next)
+        cameraController.applySettingsLive(next)
+    }
+
+    fun checkModelInstalled(spec: NeuralModelSpec): Boolean {
         return runCatching {
             NeuralModelManager.inspectModels(context)
-                .firstOrNull { it.spec == NeuralModelSpec.REAL_ESRGAN_X4PLUS }
+                .firstOrNull { it.spec == spec }
                 ?.installState == ModelInstallState.INSTALLED_READY
         }.getOrDefault(false)
     }
-    var isSrModelInstalled by remember { mutableStateOf(checkSrModelInstalled()) }
+    var isSrModelInstalled by remember { mutableStateOf(checkModelInstalled(NeuralModelSpec.REAL_ESRGAN_X4PLUS)) }
+    var isNafnetModelInstalled by remember { mutableStateOf(checkModelInstalled(NeuralModelSpec.NAFNET_SIDD_WIDTH32)) }
 
     LaunchedEffect(rootCameraEnabled) {
         rootStatus = if (rootCameraEnabled) {
@@ -238,34 +240,29 @@ fun CameraScreen() {
         mutableStateOf(CinematicEffect.byId(savedId))
     }
 
-    val activeXmlLabel = remember(xmlProfiles, advancedConfig.activeXmlProfileId) {
-        xmlProfiles.firstOrNull { it.id == advancedConfig.activeXmlProfileId }?.name
-    }
-
     LaunchedEffect(showSettings) {
         if (!showSettings) {
             val aiPrefs = context.getSharedPreferences(PREFS_AI, Context.MODE_PRIVATE)
             aiAutoDownload = aiPrefs.getBoolean(KEY_AI_AUTO_DOWNLOAD, false)
-            isSrModelInstalled = checkSrModelInstalled()
-            xmlProfiles = XmlProfileManager.listProfiles(context)
+            isSrModelInstalled = checkModelInstalled(NeuralModelSpec.REAL_ESRGAN_X4PLUS)
+            isNafnetModelInstalled = checkModelInstalled(NeuralModelSpec.NAFNET_SIDD_WIDTH32)
         }
     }
 
+    // Rebind apenas quando muda lente, modo, flash ou alternância AUTO↔MANUAL (sliders usam applySettingsLive!)
     LaunchedEffect(
         useFrontCamera,
         cameraMode,
         flashMode,
-        manualExposureEnabled,
-        manualIso,
-        manualShutterMs,
-        showSettings,
+        cameraSettings.exposureMode,
+        cameraSettings.focusMode,
+        cameraSettings.whiteBalanceMode,
         rawRebindTrigger
     ) {
-        if (showSettings && manualExposureEnabled) return@LaunchedEffect
         val activeCaps = sensorCaps ?: CameraCapabilities.inspect(context, useFrontCamera)
-        val clampedIso = activeCaps?.isoRange?.let { manualIso.coerceIn(it.lower, it.upper) } ?: manualIso
-        val shutterNs = (manualShutterMs * 1_000_000f).toLong().let { rawNs ->
-            activeCaps?.exposureTimeRangeNs?.let { rawNs.coerceIn(it.lower, it.upper) } ?: rawNs
+        val clampedState = cameraSettings.clampedFor(activeCaps)
+        if (clampedState != cameraSettings) {
+            cameraSettings = clampedState
         }
         cameraController.bind(
             lifecycleOwner = lifecycleOwner,
@@ -273,11 +270,9 @@ fun CameraScreen() {
             useFrontCamera = useFrontCamera,
             cameraMode = cameraMode,
             flashMode = flashMode,
-            exposureCompNormalized = exposureCompNormalized,
-            manualExposureEnabled = manualExposureEnabled,
-            manualIso = clampedIso,
-            manualShutterNs = shutterNs,
+            settingsState = clampedState,
             onCapabilitiesReady = { caps -> sensorCaps = caps },
+            onHardwareFeedback = { fb -> hardwareFeedback = fb },
             onAnalysisFrame = { frame ->
                 val m = frame.sceneMetrics
                 latestSceneMetrics = m
@@ -334,9 +329,6 @@ fun CameraScreen() {
                 minZoom = minZ
                 maxZoom = maxZ
                 currentZoom = currentZoom.coerceIn(minZ, maxZ)
-                if (!manualExposureEnabled && exposureCompNormalized != 0f) {
-                    cameraController.setExposureCompensationNormalized(exposureCompNormalized)
-                }
             }
         )
     }
@@ -448,20 +440,27 @@ fun CameraScreen() {
                 }
             }
 
-            // Prioridade para qualidade fotográfica e alinhamento sub-pixel em zoom >= 1.5x ou fusão ativa
-            val shouldUseBurst = currentZoom >= 1.5f || advancedConfig.requiresExtraFrames
+            // Limpeza IA é estritamente de CAPTURA ÚNICA: nunca força rajada, bracketing ou quadros extras.
+            val shouldUseBurst = !advancedConfig.aiCleanupEnabled &&
+                (currentZoom >= 1.5f || advancedConfig.requiresExtraFrames)
             if (!shouldUseBurst) {
-                val singleFile = if (smartAntiBlurEnabled) {
+                val singleFile = if (!advancedConfig.aiCleanupEnabled && smartAntiBlurEnabled) {
                     captureState = CaptureProgressState.CapturingFrames(0, 3, "Captura inteligente")
                     cameraController.captureSmartSharpestFile(frameCount = 3) { done, total ->
                         captureState = CaptureProgressState.CapturingFrames(done, total, "Captura inteligente")
                     }
                 } else {
-                    captureState = CaptureProgressState.CapturingFrames(1, 1, "Capturando foto")
+                    captureState = CaptureProgressState.CapturingFrames(
+                        1,
+                        1,
+                        if (advancedConfig.aiCleanupEnabled) "Captura única (Limpeza IA)" else "Capturando foto"
+                    )
                     cameraController.captureSingleHighResFile()
                 }
                 if (singleFile != null) {
-                    captureState = CaptureProgressState.ProcessingPhoto("Processando imagem...")
+                    captureState = CaptureProgressState.ProcessingPhoto(
+                        if (advancedConfig.aiCleanupEnabled) "Iniciando Limpeza IA..." else "Processando imagem..."
+                    )
                     val savedUri = MultiFramePhotoProcessor.processAndSave(
                         context = context,
                         frameFiles = listOf(singleFile),
@@ -481,6 +480,7 @@ fun CameraScreen() {
                     if (savedUri != null) {
                         val modeLabel = buildString {
                             append(if (cameraMode == CameraMode.PORTRAIT) "Retrato" else "Foto")
+                            if (advancedConfig.aiCleanupEnabled) append(" • Limpeza IA")
                             if (advancedConfig.hdrScapeEnabled) append(" • HDR Scape")
                         }
                         lastPhoto = CapturedPhoto(
@@ -601,11 +601,11 @@ fun CameraScreen() {
                             currentZoom = currentZoom,
                             minZoom = minZoom,
                             maxZoom = maxZoom,
-                            exposureCompNormalized = exposureCompNormalized,
+                            exposureCompNormalized = cameraSettings.requestedExposureCompNormalized,
                             onExposureChange = { ev ->
-                                exposureCompNormalized = ev
-                                prefs.edit().putFloat(KEY_EXPOSURE_COMP, ev).apply()
-                                cameraController.setExposureCompensationNormalized(ev)
+                                if (!cameraSettings.isManualExposure) {
+                                    updateCameraSettings { copy(requestedExposureCompNormalized = ev) }
+                                }
                             },
                             onLockFocus = { nx, ny ->
                                 cameraController.focusAt(nx, ny, lockAeAf = true)
@@ -658,8 +658,10 @@ fun CameraScreen() {
                             showFocusPeaking = advancedConfig.showFocusPeaking,
                             showSceneBadge = advancedConfig.aiSceneRecognitionEnabled,
                             hdrScapeActive = advancedConfig.hdrScapeEnabled,
-                            superResModelReady = advancedConfig.aiSuperResEnabled && isSrModelInstalled,
-                            activeXmlLabel = activeXmlLabel,
+                            aiCleanupActive = advancedConfig.aiCleanupEnabled,
+                            superResModelReady = (advancedConfig.aiSuperResEnabled || advancedConfig.aiCleanupEnabled) && isSrModelInstalled,
+                            nafnetModelReady = advancedConfig.aiCleanupEnabled && isNafnetModelInstalled,
+                            manualExposureActive = cameraSettings.isManualExposure,
                             telemetry = proTelemetry
                         )
 
@@ -762,7 +764,6 @@ fun CameraScreen() {
                         aspectRatio = aspectRatio,
                         flashMode = flashMode,
                         hdrScapeEnabled = advancedConfig.hdrScapeEnabled,
-                        activeXmlLabel = activeXmlLabel,
                         onSelectAspectRatio = {
                             aspectRatio = it
                             prefs.edit().putString(KEY_ASPECT_RATIO, it.name).apply()
@@ -853,7 +854,8 @@ fun CameraScreen() {
                 config = advancedConfig,
                 libPatcher = libPatcher,
                 sensorCaps = sensorCaps,
-                xmlProfiles = xmlProfiles,
+                cameraSettings = cameraSettings,
+                hardwareFeedback = hardwareFeedback,
                 aspectRatio = aspectRatio,
                 onSelectAspectRatio = {
                     aspectRatio = it
@@ -870,26 +872,37 @@ fun CameraScreen() {
                     smartAntiBlurEnabled = enabled
                     prefs.edit().putBoolean(KEY_SMART_ANTI_BLUR, enabled).apply()
                 },
-                exposureCompNormalized = exposureCompNormalized,
                 onExposureCompChange = { ev ->
-                    exposureCompNormalized = ev
-                    prefs.edit().putFloat(KEY_EXPOSURE_COMP, ev).apply()
-                    cameraController.setExposureCompensationNormalized(ev)
+                    if (!cameraSettings.isManualExposure) {
+                        updateCameraSettings { copy(requestedExposureCompNormalized = ev) }
+                    }
                 },
-                manualExposureEnabled = manualExposureEnabled,
                 onToggleManualExposure = { enabled ->
-                    manualExposureEnabled = enabled
-                    prefs.edit().putBoolean(KEY_MANUAL_EXP_ENABLED, enabled).apply()
+                    updateCameraSettings {
+                        copy(
+                            exposureMode = if (enabled) ExposureControlMode.MANUAL else ExposureControlMode.AUTO
+                        )
+                    }
                 },
-                manualIso = manualIso,
                 onManualIsoChange = { iso ->
-                    manualIso = iso
-                    prefs.edit().putInt(KEY_MANUAL_ISO, iso).apply()
+                    updateCameraSettings { copy(requestedIso = iso) }
                 },
-                manualShutterMs = manualShutterMs,
                 onManualShutterChange = { ms ->
-                    manualShutterMs = ms
-                    prefs.edit().putFloat(KEY_MANUAL_SHUTTER_MS, ms).apply()
+                    updateCameraSettings { copy(requestedShutterMs = ms) }
+                },
+                onToggleAwbLock = { locked ->
+                    updateCameraSettings {
+                        copy(
+                            whiteBalanceMode = if (locked) WhiteBalanceControlMode.LOCKED else WhiteBalanceControlMode.AUTO
+                        )
+                    }
+                },
+                onToggleFocusLock = { locked ->
+                    updateCameraSettings {
+                        copy(
+                            focusMode = if (locked) FocusControlMode.MANUAL_LOCK else FocusControlMode.CONTINUOUS_AUTO
+                        )
+                    }
                 },
                 rootCameraEnabled = rootCameraEnabled,
                 rootStatus = rootStatus,
@@ -911,26 +924,6 @@ fun CameraScreen() {
                     LibPatcherConfig.save(prefs, useFrontCamera, reset)
                     Toast.makeText(context, "Lib Patcher restaurado", Toast.LENGTH_SHORT).show()
                 },
-                onApplyXmlProfile = { profile ->
-                    val nextAdv = profile.applyToAdvancedConfig(advancedConfig)
-                    advancedConfig = nextAdv
-                    AdvancedCompPhotoConfig.save(prefs, nextAdv)
-
-                    val nextLib = profile.applyToLibPatcher(libPatcher)
-                    libPatcher = nextLib
-                    LibPatcherConfig.save(prefs, useFrontCamera, nextLib)
-
-                    // Aplica exposição do XML ao vivo no visor/sensor sem reiniciar
-                    val nextEv = (profile.exposureEv / 2.0f).coerceIn(-1f, 1f)
-                    exposureCompNormalized = nextEv
-                    prefs.edit().putFloat(KEY_EXPOSURE_COMP, nextEv).apply()
-                    if (!manualExposureEnabled) {
-                        cameraController.setExposureCompensationNormalized(nextEv)
-                    }
-                },
-                onRefreshXmlProfiles = { updatedList ->
-                    xmlProfiles = updatedList
-                },
                 onRestoreFactoryDefaults = {
                     val defaultAdv = AdvancedCompPhotoConfig()
                     advancedConfig = defaultAdv
@@ -940,16 +933,14 @@ fun CameraScreen() {
                     libPatcher = defaultLib
                     LibPatcherConfig.save(prefs, useFrontCamera, defaultLib)
 
-                    exposureCompNormalized = 0f
-                    prefs.edit().putFloat(KEY_EXPOSURE_COMP, 0f).apply()
-                    if (!manualExposureEnabled) {
-                        cameraController.setExposureCompensationNormalized(0f)
+                    updateCameraSettings {
+                        CameraSettingsState(stateVersion = this.stateVersion)
                     }
-                    xmlProfiles = XmlProfileManager.listProfiles(context)
                     Toast.makeText(context, "Configurações padrão restauradas", Toast.LENGTH_SHORT).show()
                 },
                 onModelStateChanged = {
-                    isSrModelInstalled = checkSrModelInstalled()
+                    isSrModelInstalled = checkModelInstalled(NeuralModelSpec.REAL_ESRGAN_X4PLUS)
+                    isNafnetModelInstalled = checkModelInstalled(NeuralModelSpec.NAFNET_SIDD_WIDTH32)
                 },
                 onDismiss = { showSettings = false }
             )

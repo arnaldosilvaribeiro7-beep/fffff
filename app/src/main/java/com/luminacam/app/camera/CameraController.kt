@@ -5,9 +5,12 @@ import android.content.ContentValues
 import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CaptureRequest
+import android.hardware.camera2.CaptureResult
+import android.hardware.camera2.TotalCaptureResult
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
@@ -94,6 +97,11 @@ class CameraController(private val context: Context) {
     private var previewViewRef: PreviewView? = null
     private var isFrontCamera: Boolean = false
     private var currentFlashMode: FlashMode = FlashMode.OFF
+    private var currentSensorCaps: SensorCapabilities? = null
+    private var activeSettings: CameraSettingsState = CameraSettingsState()
+    private var bindGeneration: Long = 0L
+    private var lastFeedbackSentMs: Long = 0L
+    private var hardwareFeedbackListener: ((CameraHardwareFeedback) -> Unit)? = null
 
     @Volatile
     private var isProcessingAnalysis = false
@@ -115,19 +123,22 @@ class CameraController(private val context: Context) {
         useFrontCamera: Boolean,
         cameraMode: CameraMode,
         flashMode: FlashMode,
-        exposureCompNormalized: Float = 0f,
-        manualExposureEnabled: Boolean = false,
-        manualIso: Int? = null,
-        manualShutterNs: Long? = null,
+        settingsState: CameraSettingsState,
         onCapabilitiesReady: (SensorCapabilities?) -> Unit = {},
+        onHardwareFeedback: (CameraHardwareFeedback) -> Unit = {},
         onAnalysisFrame: (DetectedSubjectFrame) -> Unit,
         onZoomRangeReady: (minZoom: Float, maxZoom: Float) -> Unit
     ) {
+        val thisBindGen = ++bindGeneration
         previewViewRef = previewView
         isFrontCamera = useFrontCamera
         currentFlashMode = flashMode
+        hardwareFeedbackListener = onHardwareFeedback
 
         val sensorCaps = CameraCapabilities.inspect(context, useFrontCamera)
+        currentSensorCaps = sensorCaps
+        val clampedSettings = settingsState.clampedFor(sensorCaps)
+        activeSettings = clampedSettings
         onCapabilitiesReady(sensorCaps)
 
         // Inicializa integração Magisk (otimizações de captura) uma única vez
@@ -138,12 +149,14 @@ class CameraController(private val context: Context) {
             magiskInitialized = true
         }
 
-        // Desativado: o ZslBuffer anterior lia apenas plano Y (cinza/baixa resolução) do ImageAnalysis
-        // e substituía a foto real. Captura normal usa ImageCapture em resolução total + processamento.
+        // Captura normal usa ImageCapture em resolução total + processamento computacional.
         zslEnabled = false
 
         val providerFuture = ProcessCameraProvider.getInstance(context)
         providerFuture.addListener({
+            // Ignora callbacks atrasados de binds anteriores (previne sobrescrita de estado recente)
+            if (thisBindGen != bindGeneration) return@addListener
+
             val provider = providerFuture.get()
             cameraProvider = provider
 
@@ -153,8 +166,12 @@ class CameraController(private val context: Context) {
                 CameraSelector.DEFAULT_BACK_CAMERA
             }
 
-            // Skip ExtensionMode.AUTO when manual ISO/shutter OR Motion Freeze is enabled so vendor extensions don't override AE_MODE_OFF
-            val selector = if (manualExposureEnabled) {
+            // Não usar extensões de fabricante quando em modo manual ou balanço/foco travado,
+            // pois extensões costumam sobrescrever AE_MODE_OFF e voltar para exposição automática.
+            val useBaseSelector = clampedSettings.isManualExposure ||
+                clampedSettings.whiteBalanceMode == WhiteBalanceControlMode.LOCKED ||
+                clampedSettings.focusMode == FocusControlMode.MANUAL_LOCK
+            val selector = if (useBaseSelector) {
                 baseSelector
             } else {
                 runCatching {
@@ -169,14 +186,18 @@ class CameraController(private val context: Context) {
                 }.getOrDefault(baseSelector)
             }
 
-            val highFpsRange = findBestHighFpsRange(useFrontCamera)
+            if (thisBindGen != bindGeneration) return@addListener
+
+            val highFpsRange = if (clampedSettings.isManualExposure) null else findBestHighFpsRange(useFrontCamera)
+            val callbackRef = createSessionFeedbackCallback(thisBindGen)
 
             val previewBuilder = Preview.Builder()
             val previewExtender = Camera2Interop.Extender(previewBuilder)
             if (highFpsRange != null) {
                 previewExtender.setCaptureRequestOption(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, highFpsRange)
             }
-            applyCamera2Options(previewExtender, sensorCaps, manualExposureEnabled, manualIso, manualShutterNs)
+            previewExtender.setSessionCaptureCallback(callbackRef)
+            applyCamera2Options(previewExtender, sensorCaps, activeSettings)
             val preview = previewBuilder
                 .build()
                 .also { it.setSurfaceProvider(previewView.surfaceProvider) }
@@ -199,7 +220,6 @@ class CameraController(private val context: Context) {
             }
             val analysis = analysisBuilder.build()
             analysis.setAnalyzer(cameraExecutor) { imageProxy ->
-                // Alimenta o buffer ZSL ANTES de analyzeProxy (que pode fechar o imageProxy)
                 if (zslEnabled) {
                     val now = System.currentTimeMillis()
                     if (now - lastZslFrameTimeMs >= 250L) {
@@ -209,6 +229,8 @@ class CameraController(private val context: Context) {
                 }
                 analyzeProxy(imageProxy, useFrontCamera, onAnalysisFrame)
             }
+
+            val effectiveFlash = if (activeSettings.isManualExposure) FlashMode.OFF else flashMode
 
             try {
                 provider.unbindAll()
@@ -232,27 +254,12 @@ class CameraController(private val context: Context) {
                     val captureBuilder = ImageCapture.Builder()
                         .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
                         .setJpegQuality(98)
-                        .setFlashMode(mapFlashMode(flashMode))
+                        .setFlashMode(mapFlashMode(effectiveFlash))
 
-                    val extender = Camera2Interop.Extender(captureBuilder)
-                    if (sensorCaps?.supportsHighQualityNoiseReduction == true) {
-                        extender.setCaptureRequestOption(
-                            CaptureRequest.NOISE_REDUCTION_MODE,
-                            CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY
-                        )
-                    }
-                    if (sensorCaps?.supportsHighQualityEdge == true) {
-                        extender.setCaptureRequestOption(
-                            CaptureRequest.EDGE_MODE,
-                            CaptureRequest.EDGE_MODE_HIGH_QUALITY
-                        )
-                    }
-                    if (sensorCaps?.supportsOis == true) {
-                        extender.setCaptureRequestOption(
-                            CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
-                            CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON
-                        )
-                    }
+                    // Correção crítica: aplica EXATAMENTE as mesmas opções Camera2 (inclusive
+                    // AE_MODE_OFF, ISO, Obturador, AWB lock, AF mode) na captura final!
+                    val captureExtender = Camera2Interop.Extender(captureBuilder)
+                    applyCamera2Options(captureExtender, sensorCaps, activeSettings)
 
                     val capture = captureBuilder.build()
                     imageCapture = capture
@@ -268,23 +275,24 @@ class CameraController(private val context: Context) {
                 }
 
                 camera = boundCamera
-                if (!manualExposureEnabled && exposureCompNormalized != 0f) {
-                    setExposureCompensationNormalized(exposureCompNormalized)
-                }
+                // Garante sincronia imediata no Camera2CameraControl (evita sobrescrita inicial da sessão)
+                applySettingsLive(activeSettings)
                 val zoomState = boundCamera.cameraInfo.zoomState.value
                 onZoomRangeReady(
                     zoomState?.minZoomRatio ?: 1f,
                     zoomState?.maxZoomRatio ?: 8f
                 )
             } catch (_: Exception) {
-                // Fallback to baseSelector if vendor extension binding fails
+                // Fallback seguro mantendo todas as opções Camera2 manuais na captura final
                 runCatching {
                     provider.unbindAll()
-                    val fallbackCapture = ImageCapture.Builder()
+                    val fallbackBuilder = ImageCapture.Builder()
                         .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
                         .setJpegQuality(98)
-                        .setFlashMode(mapFlashMode(flashMode))
-                        .build()
+                        .setFlashMode(mapFlashMode(effectiveFlash))
+                    val fallbackExtender = Camera2Interop.Extender(fallbackBuilder)
+                    applyCamera2Options(fallbackExtender, sensorCaps, activeSettings)
+                    val fallbackCapture = fallbackBuilder.build()
                     imageCapture = fallbackCapture
                     val bound = provider.bindToLifecycle(
                         lifecycleOwner,
@@ -294,9 +302,122 @@ class CameraController(private val context: Context) {
                         analysis
                     )
                     camera = bound
+                    applySettingsLive(activeSettings)
                 }
             }
         }, ContextCompat.getMainExecutor(context))
+    }
+
+    /**
+     * Atualiza parâmetros manuais/automáticos AO VIVO via Camera2CameraControl
+     * sem derrubar/recriar a sessão de câmera. Evita resets de ISO/obturador.
+     */
+    @OptIn(ExperimentalCamera2Interop::class)
+    fun applySettingsLive(settingsState: CameraSettingsState) {
+        val caps = currentSensorCaps
+        val clamped = settingsState.clampedFor(caps)
+        if (clamped.stateVersion < activeSettings.stateVersion) return
+        activeSettings = clamped
+
+        val cam = camera ?: return
+        val optionsBuilder = CaptureRequestOptions.Builder()
+
+        if (clamped.isManualExposure && caps?.isoRange != null && caps.exposureTimeRangeNs != null) {
+            val shutterNs = clamped.requestedShutterNsFor(caps)
+            optionsBuilder
+                .setCaptureRequestOption(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
+                .setCaptureRequestOption(CaptureRequest.SENSOR_SENSITIVITY, clamped.requestedIso)
+                .setCaptureRequestOption(CaptureRequest.SENSOR_EXPOSURE_TIME, shutterNs)
+                .setCaptureRequestOption(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, 0)
+            // Garante que o flash/tocha não reative AE durante modo manual
+            imageCapture?.flashMode = ImageCapture.FLASH_MODE_OFF
+            if (cam.cameraInfo.hasFlashUnit()) {
+                runCatching { cam.cameraControl.enableTorch(false) }
+            }
+        } else {
+            optionsBuilder.setCaptureRequestOption(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+            imageCapture?.flashMode = mapFlashMode(currentFlashMode)
+            applyExposureCompIndexInternal(cam, clamped.requestedExposureCompNormalized)
+        }
+
+        if (caps?.supportsAwbLock == true) {
+            optionsBuilder.setCaptureRequestOption(
+                CaptureRequest.CONTROL_AWB_LOCK,
+                clamped.whiteBalanceMode == WhiteBalanceControlMode.LOCKED
+            )
+        }
+
+        if (clamped.focusMode == FocusControlMode.MANUAL_LOCK && caps?.supportsManualFocus == true) {
+            optionsBuilder.setCaptureRequestOption(
+                CaptureRequest.CONTROL_AF_MODE,
+                CaptureRequest.CONTROL_AF_MODE_OFF
+            )
+        } else {
+            optionsBuilder.setCaptureRequestOption(
+                CaptureRequest.CONTROL_AF_MODE,
+                CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE
+            )
+        }
+
+        runCatching {
+            Camera2CameraControl.from(cam.cameraControl).setCaptureRequestOptions(optionsBuilder.build())
+        }
+    }
+
+    private fun createSessionFeedbackCallback(boundGen: Long): CameraCaptureSession.CaptureCallback {
+        return object : CameraCaptureSession.CaptureCallback() {
+            override fun onCaptureCompleted(
+                session: CameraCaptureSession,
+                request: CaptureRequest,
+                result: TotalCaptureResult
+            ) {
+                if (boundGen != bindGeneration) return
+                val now = System.currentTimeMillis()
+                // Atualiza telemetria em ~4 Hz para não sobrecarregar Compose
+                if (now - lastFeedbackSentMs < 240L) return
+                lastFeedbackSentMs = now
+
+                val snapshot = activeSettings
+                val aeMode = result.get(CaptureResult.CONTROL_AE_MODE)
+                val iso = result.get(CaptureResult.SENSOR_SENSITIVITY)
+                val shutterNs = result.get(CaptureResult.SENSOR_EXPOSURE_TIME)
+                val awbLocked = result.get(CaptureResult.CONTROL_AWB_LOCK)
+                val afMode = result.get(CaptureResult.CONTROL_AF_MODE)
+                val isManualSensor = aeMode == CaptureResult.CONTROL_AE_MODE_OFF
+
+                val warning = when {
+                    snapshot.isManualExposure && aeMode != null && aeMode != CaptureResult.CONTROL_AE_MODE_OFF ->
+                        "O hardware desta câmera manteve exposição automática (AE_MODE_OFF ignorado pelo HAL)."
+                    snapshot.isManualExposure && iso != null && kotlin.math.abs(iso - snapshot.requestedIso) > (snapshot.requestedIso * 0.12f).coerceAtLeast(15f) ->
+                        "ISO solicitado (${snapshot.requestedIso}) difere do aceito pelo sensor ($iso)."
+                    snapshot.isManualExposure && shutterNs != null -> {
+                        val reqNs = snapshot.requestedShutterNsFor(currentSensorCaps)
+                        val relDiff = kotlin.math.abs(shutterNs - reqNs).toFloat() / reqNs.coerceAtLeast(1L).toFloat()
+                        if (relDiff > 0.15f) {
+                            "Obturador aceito (${String.format(java.util.Locale.US, "%.1f ms", shutterNs / 1_000_000f)}) difere do solicitado."
+                        } else null
+                    }
+                    else -> null
+                }
+
+                val feedback = CameraHardwareFeedback(
+                    stateVersion = snapshot.stateVersion,
+                    acceptedAeMode = aeMode,
+                    acceptedIso = iso,
+                    acceptedShutterNs = shutterNs,
+                    acceptedAwbLocked = awbLocked,
+                    acceptedAfMode = afMode,
+                    isManualActiveOnSensor = isManualSensor,
+                    mismatchWarning = warning
+                )
+                ContextCompat.getMainExecutor(context).execute {
+                    // Verifica novamente versão e geração na Main thread antes de notificar a UI
+                    if (boundGen == bindGeneration && feedback.stateVersion == activeSettings.stateVersion) {
+                        hardwareFeedbackListener?.invoke(feedback)
+                    }
+                }
+            }
+        }
     }
 
 
@@ -304,14 +425,19 @@ class CameraController(private val context: Context) {
     private fun <T> applyCamera2Options(
         extender: Camera2Interop.Extender<T>,
         sensorCaps: SensorCapabilities?,
-        manualExposureEnabled: Boolean,
-        manualIso: Int?,
-        manualShutterNs: Long?
+        settings: CameraSettingsState
     ) {
-        extender.setCaptureRequestOption(
-            CaptureRequest.CONTROL_AF_MODE,
-            CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE
-        )
+        if (settings.focusMode == FocusControlMode.MANUAL_LOCK && sensorCaps?.supportsManualFocus == true) {
+            extender.setCaptureRequestOption(
+                CaptureRequest.CONTROL_AF_MODE,
+                CaptureRequest.CONTROL_AF_MODE_OFF
+            )
+        } else {
+            extender.setCaptureRequestOption(
+                CaptureRequest.CONTROL_AF_MODE,
+                CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE
+            )
+        }
         if (sensorCaps?.supportsHighQualityNoiseReduction == true) {
             extender.setCaptureRequestOption(
                 CaptureRequest.NOISE_REDUCTION_MODE,
@@ -330,15 +456,21 @@ class CameraController(private val context: Context) {
                 CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON
             )
         }
-        if (manualExposureEnabled && sensorCaps?.supportsManualSensor == true &&
-            manualIso != null && manualShutterNs != null
-        ) {
+        if (sensorCaps?.supportsAwbLock == true) {
+            extender.setCaptureRequestOption(
+                CaptureRequest.CONTROL_AWB_LOCK,
+                settings.whiteBalanceMode == WhiteBalanceControlMode.LOCKED
+            )
+        }
+        if (settings.isManualExposure && sensorCaps?.isoRange != null && sensorCaps.exposureTimeRangeNs != null) {
+            val shutterNs = settings.requestedShutterNsFor(sensorCaps)
             extender.setCaptureRequestOption(
                 CaptureRequest.CONTROL_AE_MODE,
                 CaptureRequest.CONTROL_AE_MODE_OFF
             )
-            extender.setCaptureRequestOption(CaptureRequest.SENSOR_SENSITIVITY, manualIso)
-            extender.setCaptureRequestOption(CaptureRequest.SENSOR_EXPOSURE_TIME, manualShutterNs)
+            extender.setCaptureRequestOption(CaptureRequest.SENSOR_SENSITIVITY, settings.requestedIso)
+            extender.setCaptureRequestOption(CaptureRequest.SENSOR_EXPOSURE_TIME, shutterNs)
+            extender.setCaptureRequestOption(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, 0)
         }
     }
 
@@ -548,7 +680,17 @@ class CameraController(private val context: Context) {
     }
 
     fun setExposureCompensationNormalized(normalized: Float) {
+        // Ignora EV quando exposição manual (ISO + Obturador) está ativa para não reativar AE
+        if (activeSettings.isManualExposure) return
+        val clampedEv = normalized.coerceIn(-1f, 1f)
+        activeSettings = activeSettings.withBump {
+            copy(requestedExposureCompNormalized = clampedEv)
+        }
         val cam = camera ?: return
+        applyExposureCompIndexInternal(cam, clampedEv)
+    }
+
+    private fun applyExposureCompIndexInternal(cam: Camera, normalized: Float) {
         val expState = cam.cameraInfo.exposureState
         if (!expState.isExposureCompensationSupported) return
         val range = expState.exposureCompensationRange
@@ -562,6 +704,11 @@ class CameraController(private val context: Context) {
 
     fun setFlashMode(flashMode: FlashMode) {
         currentFlashMode = flashMode
+        // Em modo manual, não ativa flash/tocha pois o HAL pode forçar AE_MODE_ON
+        if (activeSettings.isManualExposure) {
+            imageCapture?.flashMode = ImageCapture.FLASH_MODE_OFF
+            return
+        }
         imageCapture?.flashMode = mapFlashMode(flashMode)
         val cam = camera ?: return
         if (cam.cameraInfo.hasFlashUnit()) {
@@ -571,6 +718,7 @@ class CameraController(private val context: Context) {
     }
 
     fun setTorchEnabled(enabled: Boolean) {
+        if (activeSettings.isManualExposure) return
         val cam = camera ?: return
         if (cam.cameraInfo.hasFlashUnit()) {
             runCatching { cam.cameraControl.enableTorch(enabled && !isFrontCamera) }
@@ -586,11 +734,15 @@ class CameraController(private val context: Context) {
             normalizedX * view.width,
             normalizedY * view.height
         )
-        val builder = FocusMeteringAction.Builder(
-            point,
+        // Correção crítica: em modo manual, NUNCA incluir FLAG_AE no toque para foco!
+        // Anteriormente, o auto-cancel de 3s resetava o ISO e o obturador manual.
+        val flags = if (activeSettings.isManualExposure) {
+            FocusMeteringAction.FLAG_AF
+        } else {
             FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE
-        )
-        if (lockAeAf) {
+        }
+        val builder = FocusMeteringAction.Builder(point, flags)
+        if (lockAeAf || activeSettings.focusMode == FocusControlMode.MANUAL_LOCK) {
             builder.disableAutoCancel()
         } else {
             builder.setAutoCancelDuration(3, TimeUnit.SECONDS)
@@ -600,6 +752,10 @@ class CameraController(private val context: Context) {
 
     fun unlockFocusAndMetering() {
         runCatching { camera?.cameraControl?.cancelFocusAndMetering() }
+        // Reaplica imediatamente o estado manual caso o cancel tenha interferido no HAL
+        if (activeSettings.isManualExposure) {
+            applySettingsLive(activeSettings)
+        }
     }
 
     fun capturePreviewBitmap(): Bitmap? {

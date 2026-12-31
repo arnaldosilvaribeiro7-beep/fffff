@@ -47,7 +47,7 @@ data class ProTelemetry(
  * Overlays profissionais discretos e leves para o visor (NÃO alteram a foto capturada):
  * - Focus Peaking sutil em azul-claro nas bordas do quadro
  * - Zebra Exposure diagonal sobre altas luzes próximas do estouro
- * - Chips técnicos compactos (HDR Scape, SR-IA apenas se instalado, perfil XML ativo, cena óptica)
+ * - Chips técnicos compactos (HDR Scape, Limpeza IA, SR-IA e NAF apenas se instalados, cena óptica)
  */
 @Composable
 fun ProViewfinderHud(
@@ -57,8 +57,10 @@ fun ProViewfinderHud(
     telemetry: ProTelemetry,
     showFocusPeaking: Boolean = false,
     hdrScapeActive: Boolean = false,
+    aiCleanupActive: Boolean = false,
     superResModelReady: Boolean = false,
-    activeXmlLabel: String? = null,
+    nafnetModelReady: Boolean = false,
+    manualExposureActive: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     Box(modifier = modifier.fillMaxSize()) {
@@ -99,8 +101,8 @@ fun ProViewfinderHud(
             }
         }
 
-        // Badges de status técnico no canto superior esquerdo (HDR, SR-IA, XML)
-        if (hdrScapeActive || superResModelReady || !activeXmlLabel.isNullOrBlank()) {
+        // Badges de status técnico no canto superior esquerdo (independentes e honestos)
+        if (hdrScapeActive || aiCleanupActive || superResModelReady || nafnetModelReady || manualExposureActive) {
             Row(
                 horizontalArrangement = Arrangement.spacedBy(5.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -108,6 +110,22 @@ fun ProViewfinderHud(
                     .align(Alignment.TopStart)
                     .padding(10.dp)
             ) {
+                if (manualExposureActive) {
+                    HudBadge(
+                        text = "MANUAL",
+                        textColor = Color(0xFFFFD54F),
+                        bgColor = Color(0xFF2B2106).copy(alpha = 0.85f),
+                        borderColor = Color(0xFFFFD54F).copy(alpha = 0.50f)
+                    )
+                }
+                if (aiCleanupActive) {
+                    HudBadge(
+                        text = "LIMPEZA IA",
+                        textColor = Color(0xFFB3E5FC),
+                        bgColor = Color(0xFF0A2433).copy(alpha = 0.85f),
+                        borderColor = AccentBlue.copy(alpha = 0.55f)
+                    )
+                }
                 if (hdrScapeActive) {
                     HudBadge(
                         text = "HDR SCAPE",
@@ -124,13 +142,12 @@ fun ProViewfinderHud(
                         borderColor = Color(0xFF9DF068).copy(alpha = 0.45f)
                     )
                 }
-                if (!activeXmlLabel.isNullOrBlank()) {
+                if (nafnetModelReady) {
                     HudBadge(
-                        text = activeXmlLabel,
-                        textColor = Color.White,
-                        bgColor = Color.Black.copy(alpha = 0.62f),
-                        borderColor = Color.White.copy(alpha = 0.18f),
-                        maxWidthChars = 14
+                        text = "NAF",
+                        textColor = Color(0xFF80CBC4),
+                        bgColor = Color(0xFF0D2421).copy(alpha = 0.82f),
+                        borderColor = Color(0xFF80CBC4).copy(alpha = 0.45f)
                     )
                 }
             }

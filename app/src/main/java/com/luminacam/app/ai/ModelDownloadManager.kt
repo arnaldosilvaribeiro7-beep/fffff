@@ -9,12 +9,16 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
+import java.io.BufferedInputStream
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.zip.GZIPInputStream
+import java.util.zip.ZipInputStream
 import kotlin.coroutines.coroutineContext
 
 data class DownloadProgress(
@@ -56,8 +60,10 @@ object ModelDownloadManager {
     fun deleteInstalled(context: Context, spec: NeuralModelSpec): Boolean {
         val f = NeuralModelManager.modelFile(context, spec)
         val tmp = tempFile(context, spec)
+        val cfg = File(NeuralModelManager.modelsDir(context), "${spec.id}_config.json")
         var ok = true
         if (tmp.exists()) tmp.delete()
+        if (cfg.exists()) cfg.delete()
         if (f.exists()) ok = f.delete()
         NeuralModelManager.clearModelMeta(context, spec)
         return ok
@@ -185,12 +191,14 @@ object ModelDownloadManager {
                 spec.availabilityNote.ifBlank { "Sem URL oficial verificada para download direto." }
             )
 
-        val required = (spec.expectedBytes ?: (40L * 1024L * 1024L)) + MIN_EXTRA_SPACE_BYTES
+        val extraExtractionBytes = if (spec.isArchivePackage) (spec.expectedBytes ?: 110L * 1024L * 1024L) else MIN_EXTRA_SPACE_BYTES
+        val required = (spec.expectedBytes ?: (40L * 1024L * 1024L)) + extraExtractionBytes + MIN_EXTRA_SPACE_BYTES
         val freeBytes = availableStorageBytes(context)
         if (freeBytes in 1L until required) {
+            val reqMb = (required / (1024L * 1024L)).coerceAtLeast(1L)
             return@withContext ModelDownloadResult.Failed(
                 spec,
-                "Espaço insuficiente no dispositivo (mín. ~72 MB livres)."
+                "Espaço insuficiente no dispositivo (mín. ~${reqMb} MB livres)."
             )
         }
 
@@ -299,19 +307,56 @@ object ModelDownloadManager {
                 )
             )
 
-            if (spec.expectedSha256 != null) {
+            val expectedHash = spec.packageSha256 ?: spec.expectedSha256
+            if (expectedHash != null) {
                 val actualHash = NeuralModelManager.computeSha256(tmp)
-                if (!actualHash.equals(spec.expectedSha256, ignoreCase = true)) {
+                if (!actualHash.equals(expectedHash, ignoreCase = true)) {
                     tmp.delete()
-                    return@withContext ModelDownloadResult.Failed(spec, "Falha na verificação SHA-256.")
+                    return@withContext ModelDownloadResult.Failed(
+                        spec,
+                        "Falha na verificação SHA-256 do arquivo baixado."
+                    )
                 }
             }
 
             if (target.exists()) target.delete()
-            if (!tmp.renameTo(target)) {
-                tmp.copyTo(target, overwrite = true)
+
+            if (spec.isArchivePackage) {
+                onProgress(
+                    DownloadProgress(
+                        specId = spec.id,
+                        bytesDownloaded = downloaded,
+                        totalBytes = if (totalBytes > 0L) totalBytes else downloaded,
+                        fraction = 1f,
+                        statusText = "Extraindo pacote .dtmodel..."
+                    )
+                )
+                val extractErr = extractModelFromArchive(
+                    archiveFile = tmp,
+                    targetOnnxFile = target,
+                    configOutFile = File(NeuralModelManager.modelsDir(context), "${spec.id}_config.json")
+                )
                 tmp.delete()
+                if (extractErr != null) {
+                    if (target.exists()) target.delete()
+                    return@withContext ModelDownloadResult.Failed(spec, extractErr)
+                }
+            } else {
+                if (!tmp.renameTo(target)) {
+                    tmp.copyTo(target, overwrite = true)
+                    tmp.delete()
+                }
             }
+
+            onProgress(
+                DownloadProgress(
+                    specId = spec.id,
+                    bytesDownloaded = downloaded,
+                    totalBytes = if (totalBytes > 0L) totalBytes else downloaded,
+                    fraction = 1f,
+                    statusText = "Testando carregamento no ONNX Runtime..."
+                )
+            )
 
             val verified = NeuralModelManager.verifyModelIntegrity(context, spec)
             if (verified.installState != ModelInstallState.INSTALLED_READY) {
@@ -353,6 +398,154 @@ object ModelDownloadManager {
             )
         }
         downloadModel(context, spec, onProgress, requireWifi = requireWifi)
+    }
+
+    /**
+     * Extrai de forma segura o arquivo .onnx (e opcionalmente config.json) de pacotes .dtmodel.
+     * Suporta contêineres ZIP, TAR.GZ ou TAR simples, com validação contra path traversal.
+     * Retorna null em caso de sucesso ou uma mensagem clara de erro em caso de falha.
+     */
+    private fun extractModelFromArchive(
+        archiveFile: File,
+        targetOnnxFile: File,
+        configOutFile: File
+    ): String? {
+        return try {
+            val header = ByteArray(4)
+            val readCount = FileInputStream(archiveFile).use { it.read(header) }
+            if (readCount < 2) {
+                return "Pacote .dtmodel vazio ou corrompido."
+            }
+
+            val isZip = (header[0] == 0x50.toByte() && header[1] == 0x4B.toByte())
+            val isGzip = (header[0] == 0x1F.toByte() && header[1] == 0x8B.toByte())
+            val modelsRoot = targetOnnxFile.parentFile?.canonicalPath ?: return "Diretório interno inválido."
+
+            if (isZip) {
+                var foundOnnx = false
+                ZipInputStream(BufferedInputStream(FileInputStream(archiveFile))).use { zis ->
+                    while (true) {
+                        val entry = zis.nextEntry ?: break
+                        val safeName = entry.name.replace('\\', '/')
+                        if (safeName.contains("..")) {
+                            zis.closeEntry()
+                            continue
+                        }
+                        if (!entry.isDirectory) {
+                            when {
+                                safeName.endsWith(".onnx", ignoreCase = true) && !foundOnnx -> {
+                                    writeStreamSafely(zis, targetOnnxFile, modelsRoot)
+                                    foundOnnx = true
+                                }
+                                safeName.endsWith("config.json", ignoreCase = true) -> {
+                                    writeStreamSafely(zis, configOutFile, modelsRoot)
+                                }
+                            }
+                        }
+                        zis.closeEntry()
+                    }
+                }
+                return if (foundOnnx && targetOnnxFile.exists() && targetOnnxFile.length() > 1024L) {
+                    null
+                } else {
+                    "Pacote .dtmodel (ZIP) não contém arquivo .onnx válido."
+                }
+            }
+
+            // Fallback para contêiner TAR ou TAR.GZ (formato POSIX ustar)
+            val rawStream = BufferedInputStream(FileInputStream(archiveFile))
+            val tarStream = if (isGzip) GZIPInputStream(rawStream) else rawStream
+            var foundOnnx = false
+            tarStream.use { input ->
+                val block = ByteArray(512)
+                while (true) {
+                    val got = readFully(input, block)
+                    if (got < 512 || block.all { it == 0.toByte() }) break
+                    val name = String(block, 0, 100, Charsets.UTF_8).trimEnd('\u0000').trim()
+                    val sizeOctal = String(block, 124, 12, Charsets.US_ASCII).trimEnd('\u0000', ' ').trim()
+                    val fileSize = sizeOctal.toLongOrNull(8) ?: break
+                    val typeFlag = block[156].toInt().toChar()
+                    val safeName = name.replace('\\', '/')
+
+                    if ((typeFlag == '0' || typeFlag == '\u0000') && !safeName.contains("..")) {
+                        when {
+                            safeName.endsWith(".onnx", ignoreCase = true) && !foundOnnx -> {
+                                copyExactBytes(input, targetOnnxFile, fileSize)
+                                foundOnnx = true
+                            }
+                            safeName.endsWith("config.json", ignoreCase = true) -> {
+                                copyExactBytes(input, configOutFile, fileSize)
+                            }
+                            else -> skipExactBytes(input, fileSize)
+                        }
+                    } else {
+                        skipExactBytes(input, fileSize)
+                    }
+                    val padding = (512L - (fileSize % 512L)) % 512L
+                    if (padding > 0L) skipExactBytes(input, padding)
+                }
+            }
+
+            if (foundOnnx && targetOnnxFile.exists() && targetOnnxFile.length() > 1024L) {
+                null
+            } else {
+                "Formato .dtmodel não contém um modelo .onnx compatível."
+            }
+        } catch (t: Throwable) {
+            "Erro ao extrair .dtmodel: ${t.message ?: "formato não suportado"}"
+        }
+    }
+
+    private fun writeStreamSafely(input: java.io.InputStream, dest: File, allowedRootCanonical: String) {
+        val canonical = dest.canonicalPath
+        if (!canonical.startsWith(allowedRootCanonical)) {
+            throw SecurityException("Caminho de extração inválido.")
+        }
+        FileOutputStream(dest).use { out ->
+            val buf = ByteArray(32 * 1024)
+            while (true) {
+                val n = input.read(buf)
+                if (n == -1) break
+                out.write(buf, 0, n)
+            }
+            out.fd.sync()
+        }
+    }
+
+    private fun readFully(input: java.io.InputStream, buf: ByteArray): Int {
+        var total = 0
+        while (total < buf.size) {
+            val n = input.read(buf, total, buf.size - total)
+            if (n == -1) break
+            total += n
+        }
+        return total
+    }
+
+    private fun copyExactBytes(input: java.io.InputStream, dest: File, count: Long) {
+        var remaining = count
+        val buf = ByteArray(32 * 1024)
+        FileOutputStream(dest).use { out ->
+            while (remaining > 0L) {
+                val toRead = minOf(remaining, buf.size.toLong()).toInt()
+                val n = input.read(buf, 0, toRead)
+                if (n == -1) break
+                out.write(buf, 0, n)
+                remaining -= n
+            }
+            out.fd.sync()
+        }
+    }
+
+    private fun skipExactBytes(input: java.io.InputStream, count: Long) {
+        var remaining = count
+        val buf = ByteArray(16 * 1024)
+        while (remaining > 0L) {
+            val toRead = minOf(remaining, buf.size.toLong()).toInt()
+            val n = input.read(buf, 0, toRead)
+            if (n == -1) break
+            remaining -= n
+        }
     }
 
     private fun tempFile(context: Context, spec: NeuralModelSpec): File {

@@ -78,13 +78,16 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.luminacam.app.camera.CameraHardwareFeedback
+import com.luminacam.app.camera.CameraSettingsState
+import com.luminacam.app.camera.FocusControlMode
 import com.luminacam.app.camera.RootCameraStatus
 import com.luminacam.app.camera.SensorCapabilities
+import com.luminacam.app.camera.WhiteBalanceControlMode
 import com.luminacam.app.model.AspectRatioMode
 import com.luminacam.app.processing.AdvancedCompPhotoConfig
 import com.luminacam.app.processing.LibPatcherConfig
 import com.luminacam.app.processing.PhotographicStyle
-import com.luminacam.app.processing.ProcessingXmlProfile
 import com.luminacam.app.ui.components.AiModelManagerSection
 import com.luminacam.app.ui.components.SettingsGroupCard
 import com.luminacam.app.ui.components.SettingsGroupDivider
@@ -93,7 +96,6 @@ import com.luminacam.app.ui.components.SettingsSectionHeader
 import com.luminacam.app.ui.components.SettingsSliderRow
 import com.luminacam.app.ui.components.SettingsSwitchRow
 import com.luminacam.app.ui.components.SettingsValueRow
-import com.luminacam.app.ui.components.XmlProfileSection
 import com.luminacam.app.ui.theme.AccentBlue
 import com.luminacam.app.ui.theme.AccentBlueLight
 import com.luminacam.app.ui.theme.CameraBlueDark
@@ -110,7 +112,8 @@ fun CameraSettingsScreen(
     config: AdvancedCompPhotoConfig,
     libPatcher: LibPatcherConfig,
     sensorCaps: SensorCapabilities?,
-    xmlProfiles: List<ProcessingXmlProfile>,
+    cameraSettings: CameraSettingsState,
+    hardwareFeedback: CameraHardwareFeedback,
     aspectRatio: AspectRatioMode = AspectRatioMode.RATIO_3_4,
     onSelectAspectRatio: (AspectRatioMode) -> Unit = {},
     isFrontCamera: Boolean = false,
@@ -118,29 +121,22 @@ fun CameraSettingsScreen(
     onToggleGrid: (Boolean) -> Unit = {},
     smartAntiBlurEnabled: Boolean = false,
     onToggleSmartAntiBlur: (Boolean) -> Unit = {},
-    exposureCompNormalized: Float = 0f,
     onExposureCompChange: (Float) -> Unit = {},
-    manualExposureEnabled: Boolean = false,
     onToggleManualExposure: (Boolean) -> Unit = {},
-    manualIso: Int = 400,
     onManualIsoChange: (Int) -> Unit = {},
-    manualShutterMs: Float = 16f,
     onManualShutterChange: (Float) -> Unit = {},
+    onToggleAwbLock: (Boolean) -> Unit = {},
+    onToggleFocusLock: (Boolean) -> Unit = {},
     rootCameraEnabled: Boolean = false,
     rootStatus: RootCameraStatus? = null,
     onToggleRootCamera: (Boolean) -> Unit = {},
     onUpdateConfig: (AdvancedCompPhotoConfig) -> Unit,
     onUpdateLibPatcher: (LibPatcherConfig) -> Unit,
     onResetLibPatcher: () -> Unit = {},
-    onApplyXmlProfile: (ProcessingXmlProfile) -> Unit,
-    onRefreshXmlProfiles: (List<ProcessingXmlProfile>) -> Unit,
     onRestoreFactoryDefaults: () -> Unit = {},
     onModelStateChanged: () -> Unit = {},
     onDismiss: () -> Unit
 ) {
-    val activeXml = remember(xmlProfiles, config.activeXmlProfileId) {
-        xmlProfiles.firstOrNull { it.id == config.activeXmlProfileId }
-    }
     var expandLibPatcher by remember { mutableStateOf(false) }
     var expandSensorDetails by remember { mutableStateOf(false) }
 
@@ -190,12 +186,7 @@ fun CameraSettingsScreen(
                         overflow = TextOverflow.Ellipsis
                     )
                     Text(
-                        text = buildString {
-                            append("LuminaCam • Qualidade máxima")
-                            if (activeXml != null) {
-                                append(" • ${activeXml.name}")
-                            }
-                        },
+                        text = "LuminaCam • Sistema interno • Qualidade máxima",
                         color = TextSecondary,
                         fontSize = 12.sp,
                         maxLines = 1,
@@ -222,8 +213,8 @@ fun CameraSettingsScreen(
                     .verticalScroll(rememberScrollState())
                     .padding(horizontal = 16.dp)
             ) {
-                // Status rápido quando HDR Scape ou XML estiverem ativos
-                if (config.hdrScapeEnabled || activeXml != null || config.burstFusionEnabled) {
+                // Status rápido dos recursos ativos
+                if (config.aiCleanupEnabled || config.hdrScapeEnabled || config.burstFusionEnabled || cameraSettings.isManualExposure) {
                     Row(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         modifier = Modifier
@@ -231,14 +222,17 @@ fun CameraSettingsScreen(
                             .horizontalScroll(rememberScrollState())
                             .padding(bottom = 16.dp)
                     ) {
+                        if (config.aiCleanupEnabled) {
+                            ActiveStatusPill("Limpeza IA (captura única)")
+                        }
                         if (config.hdrScapeEnabled) {
                             ActiveStatusPill("HDR Scape ativo")
                         }
-                        if (config.burstFusionEnabled) {
-                            ActiveStatusPill("Fusão multi-quadro")
+                        if (cameraSettings.isManualExposure) {
+                            ActiveStatusPill("ISO/Obturador manual")
                         }
-                        if (activeXml != null) {
-                            ActiveStatusPill("XML: ${activeXml.name}")
+                        if (config.burstFusionEnabled && !config.aiCleanupEnabled) {
+                            ActiveStatusPill("Fusão multi-quadro")
                         }
                     }
                 }
@@ -325,52 +319,204 @@ fun CameraSettingsScreen(
 
                 Spacer(modifier = Modifier.height(22.dp))
 
-                // 2. EXPOSIÇÃO & CONTROLE MANUAL
+                // 2. EXPOSIÇÃO & CONTROLE MANUAL (FONTE ÚNICA DE VERDADE)
                 SettingsSectionHeader(
                     title = "Exposição e controle manual",
-                    subtitle = "Ajustes diretos do sensor via Camera2"
+                    subtitle = "Fonte única de estado sincronizada entre visor e captura final"
                 )
                 SettingsGroupCard {
-                    val evDisplay = exposureCompNormalized * 2.0f
+                    val evDisplay = cameraSettings.requestedExposureCompNormalized * 2.0f
                     SettingsSliderRow(
                         title = "Compensação de exposição (EV)",
-                        subtitle = "Clareia ou escurece a cena antes da captura",
-                        valueLabel = String.format(Locale.US, "%+.1f EV", evDisplay),
-                        value = exposureCompNormalized,
+                        subtitle = if (cameraSettings.isManualExposure) {
+                            "Pausado enquanto ISO e obturador manual estiverem ativos"
+                        } else {
+                            "Clareia ou escurece a cena antes da captura"
+                        },
+                        valueLabel = if (cameraSettings.isManualExposure) "Manual" else String.format(Locale.US, "%+.1f EV", evDisplay),
+                        value = cameraSettings.requestedExposureCompNormalized,
                         valueRange = -1f..1f,
-                        onValueChange = onExposureCompChange
+                        onValueChange = { if (!cameraSettings.isManualExposure) onExposureCompChange(it) }
                     )
                     SettingsGroupDivider()
                     SettingsSwitchRow(
                         title = "Modo manual (ISO e obturador)",
-                        subtitle = if (sensorCaps?.supportsManualSensor == true) {
-                            "Controle preciso de sensibilidade e tempo de exposição"
-                        } else {
-                            "Ativa ajustes manuais dentro dos limites suportados pela câmera"
-                        },
+                        subtitle = sensorCaps?.manualExposureSupportHint
+                            ?: "Inspecionando suporte Camera2 desta câmera...",
                         icon = Icons.Rounded.Exposure,
-                        checked = manualExposureEnabled,
+                        checked = cameraSettings.isManualExposure,
                         onCheckedChange = onToggleManualExposure
                     )
-                    AnimatedVisibility(visible = manualExposureEnabled) {
-                        Column {
+                    AnimatedVisibility(visible = cameraSettings.isManualExposure) {
+                        Column(modifier = Modifier.background(CameraSurface.copy(alpha = 0.35f))) {
                             SettingsGroupDivider()
                             SettingsSliderRow(
-                                title = "ISO",
-                                subtitle = "Faixa real: ${isoMin.toInt()} – ${isoMax.toInt()}",
-                                valueLabel = manualIso.toString(),
-                                value = manualIso.toFloat().coerceIn(isoMin, isoMax),
+                                title = "ISO solicitado",
+                                subtitle = "Faixa real do sensor: ${isoMin.toInt()} – ${isoMax.toInt()}",
+                                valueLabel = cameraSettings.requestedIso.toString(),
+                                value = cameraSettings.requestedIso.toFloat().coerceIn(isoMin, isoMax),
                                 valueRange = isoMin..isoMax,
                                 onValueChange = { onManualIsoChange(it.roundToInt()) }
                             )
                             SettingsGroupDivider()
                             SettingsSliderRow(
-                                title = "Velocidade do obturador",
-                                subtitle = "Tempo maior captura mais luz, mas exige firmeza",
-                                valueLabel = String.format(Locale.US, "%.1f ms", manualShutterMs),
-                                value = manualShutterMs.coerceIn(shutterMinMs, shutterMaxMs),
+                                title = "Obturador solicitado",
+                                subtitle = "Aplicado tanto no visor quanto na foto final (sem auto-cancel)",
+                                valueLabel = String.format(Locale.US, "%.1f ms", cameraSettings.requestedShutterMs),
+                                value = cameraSettings.requestedShutterMs.coerceIn(shutterMinMs, shutterMaxMs),
                                 valueRange = shutterMinMs..shutterMaxMs,
                                 onValueChange = onManualShutterChange
+                            )
+                            SettingsGroupDivider()
+                            Column(
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 16.dp, vertical = 12.dp)
+                            ) {
+                                Text(
+                                    text = "Leitura real do sensor (Camera2)",
+                                    color = AccentBlueLight,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                val acceptedIsoText = hardwareFeedback.acceptedIso?.toString() ?: "Aguardando..."
+                                val acceptedShutterText = hardwareFeedback.acceptedShutterMs?.let {
+                                    String.format(Locale.US, "%.2f ms", it)
+                                } ?: "Aguardando..."
+                                Text(
+                                    text = "ISO aceito: $acceptedIsoText  •  Obturador aceito: $acceptedShutterText",
+                                    color = TextPrimary,
+                                    fontSize = 12.sp
+                                )
+                                Text(
+                                    text = if (hardwareFeedback.isManualActiveOnSensor) {
+                                        "Status do sensor: AE desligado (manual travado)"
+                                    } else {
+                                        "Status do sensor: exposição automática ativa"
+                                    },
+                                    color = if (hardwareFeedback.isManualActiveOnSensor) Color(0xFF81C784) else Color(0xFFFFB74D),
+                                    fontSize = 11.sp
+                                )
+                                if (!hardwareFeedback.mismatchWarning.isNullOrBlank()) {
+                                    Text(
+                                        text = hardwareFeedback.mismatchWarning,
+                                        color = Color(0xFFFF8A80),
+                                        fontSize = 11.sp
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    SettingsGroupDivider()
+                    SettingsSwitchRow(
+                        title = "Travar balanço de branco (AWB)",
+                        subtitle = if (sensorCaps?.supportsAwbLock == true) {
+                            "Impede mudanças automáticas de temperatura de cor"
+                        } else {
+                            "Não suportado por esta câmera (mantido em automático)"
+                        },
+                        icon = Icons.Rounded.WbSunny,
+                        checked = cameraSettings.whiteBalanceMode == WhiteBalanceControlMode.LOCKED && sensorCaps?.supportsAwbLock == true,
+                        onCheckedChange = { if (sensorCaps?.supportsAwbLock == true) onToggleAwbLock(it) }
+                    )
+                    SettingsGroupDivider()
+                    SettingsSwitchRow(
+                        title = "Travar foco atual",
+                        subtitle = if (sensorCaps?.supportsManualFocus == true) {
+                            "Mantém a distância focal fixa sem refocar sozinho"
+                        } else {
+                            "Lente com foco fixo ou AF contínuo obrigatório neste sensor"
+                        },
+                        icon = Icons.Rounded.CenterFocusStrong,
+                        checked = cameraSettings.focusMode == FocusControlMode.MANUAL_LOCK && sensorCaps?.supportsManualFocus == true,
+                        onCheckedChange = { if (sensorCaps?.supportsManualFocus == true) onToggleFocusLock(it) }
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(22.dp))
+
+                // 3. LIMPEZA IA — CAPTURA ÚNICA (INDEPENDENTE DE HDR E MULTI-QUADRO)
+                SettingsSectionHeader(
+                    title = "Limpeza IA — Processamento avançado",
+                    subtitle = "Captura única: Real-ESRGAN-x4plus → NAFNet-SIDD-width32 → Refinamento"
+                )
+                SettingsGroupCard {
+                    SettingsSwitchRow(
+                        title = "Limpeza IA — Processamento avançado",
+                        subtitle = "Usa apenas 1 foto. Nunca altera ISO/obturador nem força HDR ou rajada.",
+                        icon = Icons.Rounded.AutoAwesome,
+                        checked = config.aiCleanupEnabled,
+                        badge = "ÚNICA",
+                        onCheckedChange = { onUpdateConfig(config.copy(aiCleanupEnabled = it)) }
+                    )
+                    AnimatedVisibility(visible = config.aiCleanupEnabled) {
+                        Column(
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(CameraSurface.copy(alpha = 0.35f))
+                                .padding(horizontal = 16.dp, vertical = 12.dp)
+                        ) {
+                            Text(
+                                text = "Resolução de exportação",
+                                color = TextPrimary,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Medium
+                            )
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                val origSelected = config.aiCleanupKeepOriginalResolution
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 48.dp)
+                                        .clip(RoundedCornerShape(14.dp))
+                                        .background(if (origSelected) AccentBlue else CameraSurface)
+                                        .clickable { onUpdateConfig(config.copy(aiCleanupKeepOriginalResolution = true)) }
+                                        .padding(horizontal = 8.dp)
+                                ) {
+                                    Text(
+                                        text = "Resolução original",
+                                        color = if (origSelected) Color(0xFF061321) else TextPrimary,
+                                        fontSize = 12.sp,
+                                        fontWeight = if (origSelected) FontWeight.Bold else FontWeight.Medium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                val upSelected = !config.aiCleanupKeepOriginalResolution
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 48.dp)
+                                        .clip(RoundedCornerShape(14.dp))
+                                        .background(if (upSelected) AccentBlue else CameraSurface)
+                                        .clickable { onUpdateConfig(config.copy(aiCleanupKeepOriginalResolution = false)) }
+                                        .padding(horizontal = 8.dp)
+                                ) {
+                                    Text(
+                                        text = "Resolução ampliada",
+                                        color = if (upSelected) Color(0xFF061321) else TextPrimary,
+                                        fontSize = 12.sp,
+                                        fontWeight = if (upSelected) FontWeight.Bold else FontWeight.Medium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                            Text(
+                                text = if (config.aiCleanupKeepOriginalResolution) {
+                                    "Fluxo: 1 foto → Real-ESRGAN → NAFNet → refinamento → retorno exato à resolução nativa via Lanczos-4."
+                                } else {
+                                    "Fluxo: 1 foto → Real-ESRGAN → NAFNet → refinamento → exportação ampliada (máx. 4608 px)."
+                                },
+                                color = TextSecondary,
+                                fontSize = 11.sp
                             )
                         }
                     }
@@ -798,31 +944,10 @@ fun CameraSettingsScreen(
 
                 Spacer(modifier = Modifier.height(22.dp))
 
-                // 6. PERFIS XML (ESTILO GCAM)
+                // 6. MODELOS DE IA (ONNX RUNTIME — REAL-ESRGAN & NAFNET)
                 SettingsSectionHeader(
-                    title = "Perfis XML",
-                    subtitle = "Importe, gerencie e alterne configurações ao vivo (LuminaCam e compatibilidade parcial GCam)"
-                )
-                SettingsGroupCard {
-                    Column(modifier = Modifier.padding(14.dp)) {
-                        XmlProfileSection(
-                            context = context,
-                            config = config,
-                            libPatcher = libPatcher,
-                            xmlProfiles = xmlProfiles,
-                            onApplyXmlProfile = onApplyXmlProfile,
-                            onRefreshXmlProfiles = onRefreshXmlProfiles,
-                            onRestoreFactoryDefaults = onRestoreFactoryDefaults
-                        )
-                    }
-                }
-
-                Spacer(modifier = Modifier.height(22.dp))
-
-                // 7. MODELOS DE IA (EXCLUSIVO SUPER-RESOLUÇÃO)
-                SettingsSectionHeader(
-                    title = "Modelo de super-resolução",
-                    subtitle = "Gerenciamento real do Real-ESRGAN-x4plus (ONNX)"
+                    title = "Modelos de IA (ONNX Runtime)",
+                    subtitle = "Download real e independente com verificação SHA-256 e teste no runtime ARM64 CPU"
                 )
                 SettingsGroupCard {
                     Column(modifier = Modifier.padding(14.dp)) {
@@ -919,14 +1044,47 @@ fun CameraSettingsScreen(
                             )
                             SettingsGroupDivider()
                             SettingsValueRow(
-                                title = "Sensor manual (Camera2)",
-                                value = if (sensorCaps?.supportsManualSensor == true) "Suportado" else "Limitado"
+                                title = "Sensor manual / AE_MODE_OFF",
+                                value = if (sensorCaps?.isFullManualExposureSupported == true) "Completo" else "Limitado"
+                            )
+                            SettingsGroupDivider()
+                            SettingsValueRow(
+                                title = "Nível de hardware Camera2",
+                                value = sensorCaps?.hardwareLevelLabel ?: "—"
                             )
                             SettingsGroupDivider()
                             SettingsValueRow(
                                 title = "Motor neural",
                                 icon = Icons.Rounded.Memory,
-                                value = "ONNX Runtime"
+                                value = "ONNX Runtime (CPU ARM64)"
+                            )
+                        }
+                    }
+                    SettingsGroupDivider()
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 12.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = onRestoreFactoryDefaults,
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Restore,
+                                contentDescription = null,
+                                tint = AccentBlue,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = "Restaurar configurações padrão",
+                                color = AccentBlue,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Medium
                             )
                         }
                     }

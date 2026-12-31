@@ -1,10 +1,5 @@
 package com.luminacam.app.ui.components
 
-import android.net.Uri
-import android.provider.OpenableColumns
-import android.widget.Toast
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -21,14 +16,11 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.CenterFocusStrong
-import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.ColorLens
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.PhotoCamera
 import androidx.compose.material.icons.rounded.Visibility
-import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
@@ -45,20 +37,15 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.luminacam.app.ai.NeuralModelManager
 import com.luminacam.app.camera.SensorCapabilities
 import com.luminacam.app.processing.AdvancedCompPhotoConfig
 import com.luminacam.app.processing.LibPatcherConfig
 import com.luminacam.app.processing.PhotographicStyle
-import com.luminacam.app.processing.ProcessingXmlProfile
-import com.luminacam.app.processing.XmlProfileManager
 import com.luminacam.app.ui.theme.AccentBlue
 import com.luminacam.app.ui.theme.AccentBlueLight
-import com.luminacam.app.ui.theme.CameraBlueDark
 import com.luminacam.app.ui.theme.CameraSurface
 import com.luminacam.app.ui.theme.CameraSurfaceElevated
 import com.luminacam.app.ui.theme.TextPrimary
@@ -69,48 +56,13 @@ fun AdvancedCompPhotoSettingsSection(
     config: AdvancedCompPhotoConfig,
     libPatcher: LibPatcherConfig,
     sensorCaps: SensorCapabilities?,
-    xmlProfiles: List<ProcessingXmlProfile>,
-    onUpdateConfig: (AdvancedCompPhotoConfig) -> Unit,
-    onApplyXmlProfile: (ProcessingXmlProfile) -> Unit,
-    onRefreshXmlProfiles: (List<ProcessingXmlProfile>) -> Unit
+    onUpdateConfig: (AdvancedCompPhotoConfig) -> Unit
 ) {
-    val context = LocalContext.current
-    val modelStatuses = remember { NeuralModelManager.inspectModels(context) }
-    // Exibe somente XMLs importados pelo usuário (sem perfis pré-prontos)
-    val importedXmls = remember(xmlProfiles) { xmlProfiles.filter { !it.isDefault } }
-
     var expandAi by remember { mutableStateOf(true) }
     var expandCompAssist by remember { mutableStateOf(false) }
     var expandCompPhoto by remember { mutableStateOf(false) }
     var expandStyles by remember { mutableStateOf(false) }
     var expandHud by remember { mutableStateOf(false) }
-    var expandXml by remember { mutableStateOf(false) }
-
-    val importLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument()
-    ) { uri: Uri? ->
-        if (uri != null) {
-            val fileName = runCatching {
-                context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
-                    if (c.moveToFirst()) c.getString(0) else null
-                }
-            }.getOrNull()
-            val xmlText = runCatching {
-                context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
-            }.getOrNull()
-            val parsed = xmlText?.let { XmlProfileManager.parseAndValidateXml(it).getOrNull() }
-            if (parsed != null) {
-                val displayName = fileName?.removeSuffix(".xml")?.takeIf { it.isNotBlank() } ?: parsed.name
-                val imported = parsed.copy(name = displayName, isDefault = false)
-                XmlProfileManager.saveProfile(context, imported)
-                onRefreshXmlProfiles(XmlProfileManager.listProfiles(context))
-                onApplyXmlProfile(imported)
-                Toast.makeText(context, "XML '${imported.name}' ativo", Toast.LENGTH_SHORT).show()
-            } else {
-                Toast.makeText(context, "XML inválido", Toast.LENGTH_SHORT).show()
-            }
-        }
-    }
 
     Column(verticalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
         // 1. Inteligência Artificial Local
@@ -254,76 +206,6 @@ fun AdvancedCompPhotoSettingsSection(
                 checked = config.showZebraClipping,
                 onCheckedChange = { onUpdateConfig(config.copy(showZebraClipping = it)) }
             )
-            }
-        }
-
-        // 6. Armazenamento e Perfis XML (somente importar XML + exibir arquivo importado)
-        CategoryCard(
-            title = "Armazenamento e Perfis XML",
-            icon = Icons.Rounded.Code,
-            expanded = expandXml,
-            onToggle = { expandXml = !expandXml }
-        ) {
-            AdvSwitchRow(
-                title = "Ativar sistema XML",
-                checked = config.xmlSystemEnabled,
-                onCheckedChange = { onUpdateConfig(config.copy(xmlSystemEnabled = it)) }
-            )
-            if (config.xmlSystemEnabled) {
-                FilledTonalButton(
-                    onClick = { importLauncher.launch(arrayOf("text/xml", "application/xml", "*/*")) },
-                    shape = CircleShape,
-                    colors = ButtonDefaults.filledTonalButtonColors(
-                        containerColor = CameraBlueDark,
-                        contentColor = AccentBlueLight
-                    ),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Text("Importar XML", fontSize = 12.sp, fontWeight = FontWeight.Medium)
-                }
-
-                if (importedXmls.isEmpty()) {
-                    Text(
-                        text = "Nenhum arquivo XML importado",
-                        color = TextSecondary,
-                        fontSize = 11.sp,
-                        modifier = Modifier.padding(top = 2.dp)
-                    )
-                } else {
-                    importedXmls.forEach { profile ->
-                        val isActive = config.activeXmlProfileId == profile.id
-                        Row(
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(14.dp))
-                                .background(if (isActive) CameraBlueDark else CameraSurface)
-                                .clickable { onApplyXmlProfile(profile) }
-                                .padding(horizontal = 12.dp, vertical = 10.dp)
-                        ) {
-                            Text(
-                                text = "${profile.name}.xml" + if (isActive) " • Ativo" else "",
-                                color = if (isActive) AccentBlueLight else TextPrimary,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Medium,
-                                modifier = Modifier.weight(1f)
-                            )
-                            Text(
-                                text = "Excluir",
-                                color = Color(0xFFFF8A80),
-                                fontSize = 11.sp,
-                                modifier = Modifier
-                                    .clip(CircleShape)
-                                    .clickable {
-                                        XmlProfileManager.deleteProfile(context, profile.id)
-                                        onRefreshXmlProfiles(XmlProfileManager.listProfiles(context))
-                                    }
-                                    .padding(horizontal = 8.dp, vertical = 4.dp)
-                            )
-                        }
-                    }
-                }
             }
         }
     }

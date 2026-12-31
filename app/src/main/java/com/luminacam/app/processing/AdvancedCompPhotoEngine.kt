@@ -181,9 +181,13 @@ object AdvancedCompPhotoEngine {
             )
             val neuralSr = if (srStatus.installState == ModelInstallState.INSTALLED_READY) {
                 onProgress("Super-resolução neural (Real-ESRGAN)...")
-                NeuralModelManager.runRealEsrganX4PlusTiled(context, working) { progress ->
-                    onProgress("Real-ESRGAN: ${(progress * 100f).toInt()}%")
-                }
+                NeuralModelManager.runRealEsrganX4PlusTiled(
+                    context = context,
+                    source = working,
+                    onProgress = { progress ->
+                        onProgress("Real-ESRGAN: ${(progress * 100f).toInt()}%")
+                    }
+                )
             } else {
                 null
             }

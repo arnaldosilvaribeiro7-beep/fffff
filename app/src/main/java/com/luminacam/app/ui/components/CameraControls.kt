@@ -90,7 +90,6 @@ import com.luminacam.app.camera.RootCameraStatus
 import com.luminacam.app.camera.SensorCapabilities
 import com.luminacam.app.processing.AdvancedCompPhotoConfig
 import com.luminacam.app.processing.LibPatcherConfig
-import com.luminacam.app.processing.ProcessingXmlProfile
 import com.luminacam.app.model.AspectRatioMode
 import com.luminacam.app.model.CameraMode
 import com.luminacam.app.model.CaptureProgressState
@@ -121,7 +120,6 @@ fun CameraTopBar(
     aspectRatio: AspectRatioMode,
     flashMode: FlashMode,
     hdrScapeEnabled: Boolean = false,
-    activeXmlLabel: String? = null,
     onSelectAspectRatio: (AspectRatioMode) -> Unit,
     onCycleFlash: () -> Unit,
     onToggleHdrScape: () -> Unit = {},
@@ -235,23 +233,6 @@ fun CameraTopBar(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(2.dp)
         ) {
-            if (!activeXmlLabel.isNullOrBlank()) {
-                Text(
-                    text = if (activeXmlLabel.length > 9) activeXmlLabel.take(8) + "…" else activeXmlLabel,
-                    color = AccentBlueLight,
-                    fontSize = 10.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier
-                        .minimumInteractiveComponentSize()
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(CameraBlueDark.copy(alpha = 0.72f))
-                        .clickable { onOpenSettings() }
-                        .padding(horizontal = 8.dp, vertical = 6.dp)
-                )
-            }
-
             IconButton(
                 onClick = onCycleFlash,
                 modifier = Modifier.testTag("flash_button")
@@ -625,7 +606,6 @@ fun SettingsModalDialog(
     rootCameraEnabled: Boolean,
     rootStatus: RootCameraStatus?,
     advancedConfig: AdvancedCompPhotoConfig,
-    xmlProfiles: List<ProcessingXmlProfile>,
     onToggleGrid: (Boolean) -> Unit,
     onUpdateLibPatcher: (LibPatcherConfig) -> Unit,
     onResetLibPatcher: () -> Unit,
@@ -635,8 +615,6 @@ fun SettingsModalDialog(
     onChangeManualShutterMs: (Float) -> Unit,
     onToggleRootCamera: (Boolean) -> Unit,
     onUpdateAdvancedConfig: (AdvancedCompPhotoConfig) -> Unit,
-    onApplyXmlProfile: (ProcessingXmlProfile) -> Unit,
-    onRefreshXmlProfiles: (List<ProcessingXmlProfile>) -> Unit,
     onDismiss: () -> Unit
 ) {
     Dialog(
@@ -753,15 +731,12 @@ fun SettingsModalDialog(
 
 
 
-                // Advanced Computational Photography & Configurações XML (opcionais)
+                // Fotografia Computacional & IA (sem sistema XML)
                 AdvancedCompPhotoSettingsSection(
                     config = advancedConfig,
                     libPatcher = libPatcher,
                     sensorCaps = sensorCaps,
-                    xmlProfiles = xmlProfiles,
-                    onUpdateConfig = onUpdateAdvancedConfig,
-                    onApplyXmlProfile = onApplyXmlProfile,
-                    onRefreshXmlProfiles = onRefreshXmlProfiles
+                    onUpdateConfig = onUpdateAdvancedConfig
                 )
 
                 // Modo Root (su / Magisk / KernelSU)

@@ -73,9 +73,10 @@ private const val KEY_AUTO_DOWNLOAD = "ai_auto_download"
 private const val KEY_WIFI_ONLY = "ai_wifi_only"
 
 /**
- * Painel real e exclusivo do modelo de Super-Resolução (Real-ESRGAN-x4plus ONNX).
- * Corrige o bug onde o download manual era bloqueado se o download automático estivesse desligado.
- * Nunca exibe o modelo como instalado ou ativo sem arquivo íntegro verificado localmente.
+ * Painel real e independente dos modelos neurais ONNX do LuminaCam:
+ * - Real-ESRGAN-x4plus (Super-Resolução 4x — preservado e executado primeiro)
+ * - NAFNet-SIDD-width32 (Restauração e redução de ruído — pacote oficial darktable-ai .dtmodel)
+ * Nunca exibe um modelo como instalado ou ativo sem arquivo íntegro verificado localmente.
  */
 @Composable
 fun AiModelManagerSection(
@@ -87,7 +88,7 @@ fun AiModelManagerSection(
     var statuses by remember { mutableStateOf(NeuralModelManager.inspectModels(context)) }
     val activeProgress = remember { mutableStateMapOf<String, DownloadProgress>() }
     val lastErrors = remember { mutableStateMapOf<String, String>() }
-    var isVerifying by remember { mutableStateOf(false) }
+    val verifyingModels = remember { mutableStateMapOf<String, Boolean>() }
 
     val prefs = remember { context.getSharedPreferences(PREFS_AI, Context.MODE_PRIVATE) }
     var autoDownload by remember { mutableStateOf(prefs.getBoolean(KEY_AUTO_DOWNLOAD, false)) }
@@ -145,10 +146,11 @@ fun AiModelManagerSection(
             val progress = activeProgress[spec.id]
             val errorMsg = lastErrors[spec.id]
             val isDownloading = progress != null
+            val isVerifyingThis = verifyingModels[spec.id] == true
 
             val (badgeColor, badgeBg, badgeText) = when {
                 isDownloading -> Triple(AccentBlueLight, CameraBlueDark, "Baixando")
-                isVerifying -> Triple(AccentBlueLight, CameraBlueDark, "Verificando")
+                isVerifyingThis -> Triple(AccentBlueLight, CameraBlueDark, "Verificando")
                 st.installState == ModelInstallState.INSTALLED_READY -> Triple(Color(0xFF81C784), Color(0x224CAF50), "Instalado")
                 st.installState == ModelInstallState.CORRUPTED -> Triple(Color(0xFFFF8A80), Color(0x22F44336), "Corrompido")
                 st.installState == ModelInstallState.INCOMPATIBLE -> Triple(Color(0xFFFFB74D), Color(0x22FF9800), "Incompatível")
@@ -333,7 +335,7 @@ fun AiModelManagerSection(
                                 onClick = { launchManualDownload(spec, overrideWifi = true) },
                                 modifier = Modifier.align(Alignment.End)
                             ) {
-                                Text("Baixar mesmo assim (~34 MB)", color = AccentBlueLight, fontSize = 12.sp)
+                                Text("Baixar mesmo assim (${spec.approxSizeLabel})", color = AccentBlueLight, fontSize = 12.sp)
                             }
                         }
                     } else if (!errorMsg.isNullOrBlank()) {
@@ -389,12 +391,12 @@ fun AiModelManagerSection(
                         st.installState == ModelInstallState.INSTALLED_READY -> {
                             FilledTonalButton(
                                 onClick = {
-                                    isVerifying = true
+                                    verifyingModels[spec.id] = true
                                     scope.launch {
                                         val res = withContext(Dispatchers.IO) {
                                             NeuralModelManager.verifyModelIntegrity(context, spec)
                                         }
-                                        isVerifying = false
+                                        verifyingModels.remove(spec.id)
                                         Toast.makeText(
                                             context,
                                             "${spec.displayName}: ${res.sourceLocation}",
@@ -403,7 +405,7 @@ fun AiModelManagerSection(
                                         refresh()
                                     }
                                 },
-                                enabled = !isVerifying,
+                                enabled = !isVerifyingThis,
                                 shape = RoundedCornerShape(14.dp),
                                 colors = ButtonDefaults.filledTonalButtonColors(
                                     containerColor = CameraBlueDark,
@@ -417,7 +419,7 @@ fun AiModelManagerSection(
                                     modifier = Modifier.size(16.dp)
                                 )
                                 Spacer(modifier = Modifier.width(6.dp))
-                                Text(if (isVerifying) "Testando..." else "Verificar", fontSize = 12.sp)
+                                Text(if (isVerifyingThis) "Testando..." else "Verificar", fontSize = 12.sp)
                             }
                             OutlinedButton(
                                 onClick = { launchManualDownload(spec) },
@@ -500,7 +502,7 @@ fun AiModelManagerSection(
                 Column(modifier = Modifier.weight(1f)) {
                     Text("Somente por Wi-Fi", color = TextPrimary, fontSize = 14.sp)
                     Text(
-                        "Evita baixar ~34 MB usando dados móveis",
+                        "Evita baixar modelos (~34 MB e ~103 MB) usando dados móveis",
                         color = TextSecondary,
                         fontSize = 12.sp
                     )
@@ -534,7 +536,7 @@ fun AiModelManagerSection(
                 Column(modifier = Modifier.weight(1f)) {
                     Text("Download automático sob demanda", color = TextPrimary, fontSize = 14.sp)
                     Text(
-                        "Baixa o Real-ESRGAN ao capturar com super-resolução",
+                        "Baixa Real-ESRGAN ou NAFNet ao capturar com o modo correspondente",
                         color = TextSecondary,
                         fontSize = 12.sp
                     )

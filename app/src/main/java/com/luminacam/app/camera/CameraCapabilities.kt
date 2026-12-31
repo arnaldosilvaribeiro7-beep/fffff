@@ -17,13 +17,35 @@ data class SensorCapabilities(
     val supportsYuvReprocessing: Boolean,
     val supportsZsl: Boolean,
     val supportsManualSensor: Boolean,
+    val supportsAeModeOff: Boolean,
+    val supportsAwbLock: Boolean,
+    val supportsManualFocus: Boolean,
     val supportsHighQualityNoiseReduction: Boolean,
     val supportsHighQualityEdge: Boolean,
     val supportsOis: Boolean,
     val isoRange: Range<Int>?,
     val exposureTimeRangeNs: Range<Long>?,
+    val minimumFocusDistance: Float,
     val maxOutputSizeLabel: String
-)
+) {
+    /**
+     * Verdadeiro apenas quando o HAL realmente anuncia AE_MODE_OFF + MANUAL_SENSOR + faixas válidas.
+     */
+    val isFullManualExposureSupported: Boolean
+        get() = supportsManualSensor && supportsAeModeOff && isoRange != null && exposureTimeRangeNs != null
+
+    val manualExposureSupportHint: String
+        get() = when {
+            isFullManualExposureSupported ->
+                "Suporte completo a ISO e obturador manual (AE_MODE_OFF disponível nesta câmera)."
+            supportsManualSensor && isoRange != null && exposureTimeRangeNs != null ->
+                "O sensor anuncia faixas manuais, mas não confirma AE_MODE_OFF explícito. O hardware pode limitar os valores."
+            isFront ->
+                "A câmera frontal (${hardwareLevelLabel}) não suporta controle manual completo de ISO/obturador neste dispositivo; o sensor permanecerá em automático se rejeitar AE_MODE_OFF."
+            else ->
+                "Esta câmera (${hardwareLevelLabel}) não anuncia suporte completo a MANUAL_SENSOR/AE_MODE_OFF; valores manuais podem não ser aplicados pelo hardware."
+        }
+}
 
 object CameraCapabilities {
 
@@ -54,6 +76,13 @@ object CameraCapabilities {
             val supportsRawCap = caps.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_RAW)
             val supportsManual = caps.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR)
             val supportsYuvReproc = caps.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_YUV_REPROCESSING)
+
+            val aeModes = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_MODES) ?: IntArray(0)
+            val supportsAeModeOff = aeModes.contains(CameraCharacteristics.CONTROL_AE_MODE_OFF)
+            val supportsAwbLock = chars.get(CameraCharacteristics.CONTROL_AWB_LOCK_AVAILABLE) ?: false
+            val afModes = chars.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES) ?: IntArray(0)
+            val minFocusDist = chars.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
+            val supportsManualFocus = afModes.contains(CameraCharacteristics.CONTROL_AF_MODE_OFF) && minFocusDist > 0f
 
             val streamMap = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
             val formats = streamMap?.outputFormats ?: IntArray(0)
@@ -86,11 +115,15 @@ object CameraCapabilities {
                 supportsYuvReprocessing = supportsYuvReproc,
                 supportsZsl = supportsZsl,
                 supportsManualSensor = supportsManual,
+                supportsAeModeOff = supportsAeModeOff,
+                supportsAwbLock = supportsAwbLock,
+                supportsManualFocus = supportsManualFocus,
                 supportsHighQualityNoiseReduction = nrModes.contains(CameraCharacteristics.NOISE_REDUCTION_MODE_HIGH_QUALITY),
                 supportsHighQualityEdge = edgeModes.contains(CameraCharacteristics.EDGE_MODE_HIGH_QUALITY),
                 supportsOis = oisModes.contains(CameraCharacteristics.LENS_OPTICAL_STABILIZATION_MODE_ON),
                 isoRange = chars.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE),
                 exposureTimeRangeNs = chars.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE),
+                minimumFocusDistance = minFocusDist,
                 maxOutputSizeLabel = maxSizeLabel
             )
         }.getOrNull()

@@ -158,23 +158,47 @@ object MultiFramePhotoProcessor {
             if (bitmaps.isEmpty()) return@withContext null
 
             val advActive = advancedConfig != null && advancedConfig.hasAnyActiveFeature
-            val advResult = if (advActive) {
-                AdvancedCompPhotoEngine.process(context = context, frames = bitmaps, config = advancedConfig!!, zoomRatio = zoomRatio, onProgress = onProgress, autoDownloadAuthorized = autoDownloadAuthorized)
+            val cleanupActive = advancedConfig?.aiCleanupEnabled == true
+            val cleanupResult = if (cleanupActive) {
+                val singleRef = if (bitmaps.size == 1) bitmaps[0] else selectSharpestFrame(bitmaps)
+                SingleShotAiCleanupEngine.process(
+                    context = context,
+                    singleFrame = singleRef,
+                    keepOriginalResolution = advancedConfig!!.aiCleanupKeepOriginalResolution,
+                    applyHdrScape = advancedConfig.hdrScapeEnabled,
+                    hdrScapeParams = advancedConfig.toHdrScapeParams(),
+                    autoDownloadAuthorized = autoDownloadAuthorized,
+                    onProgress = onProgress
+                )
             } else null
 
-            val subPixelZoomResult = if (advResult != null) {
-                advResult.bitmap
-            } else if (zoomRatio >= 2.0f && bitmaps.size >= 2) {
-                OpenCvComputationalEngine.superResolveBurstSubPixel(bitmaps, zoomRatio)?.also { srBmp ->
-                    val zNorm = ((zoomRatio - 2.0f) / 6.0f).coerceIn(0f, 1f)
-                    OpenCvComputationalEngine.denoiseYCrCb(
-                        bitmap = srBmp,
-                        lumaStrength = 0.12f + 0.10f * zNorm,
-                        chromaStrength = 0.22f + 0.16f * zNorm
-                    )
-                    applyHighZoomDetailReconstruction(srBmp, zoomRatio)
-                }
+            val advResult = if (!cleanupActive && advActive) {
+                AdvancedCompPhotoEngine.process(
+                    context = context,
+                    frames = bitmaps,
+                    config = advancedConfig!!,
+                    zoomRatio = zoomRatio,
+                    onProgress = onProgress,
+                    autoDownloadAuthorized = autoDownloadAuthorized
+                )
             } else null
+
+            val subPixelZoomResult = when {
+                cleanupResult != null -> cleanupResult.bitmap
+                advResult != null -> advResult.bitmap
+                zoomRatio >= 2.0f && bitmaps.size >= 2 -> {
+                    OpenCvComputationalEngine.superResolveBurstSubPixel(bitmaps, zoomRatio)?.also { srBmp ->
+                        val zNorm = ((zoomRatio - 2.0f) / 6.0f).coerceIn(0f, 1f)
+                        OpenCvComputationalEngine.denoiseYCrCb(
+                            bitmap = srBmp,
+                            lumaStrength = 0.12f + 0.10f * zNorm,
+                            chromaStrength = 0.22f + 0.16f * zNorm
+                        )
+                        applyHighZoomDetailReconstruction(srBmp, zoomRatio)
+                    }
+                }
+                else -> null
+            }
 
             val superRes = if (subPixelZoomResult != null) {
                 subPixelZoomResult
@@ -217,7 +241,8 @@ object MultiFramePhotoProcessor {
             val savedUri = saveToGallery(
                 context = context,
                 bitmap = finalOutput,
-                prefix = if (cameraMode == CameraMode.PORTRAIT) "LuminaCam_Retrato" else "LuminaCam_Foto"
+                prefix = if (cameraMode == CameraMode.PORTRAIT) "LuminaCam_Retrato" else "LuminaCam_Foto",
+                sourceExifFile = frameFiles.firstOrNull()
             )
             if (!finalOutput.isRecycled) finalOutput.recycle()
             savedUri
@@ -1538,9 +1563,12 @@ object MultiFramePhotoProcessor {
     }
 
 
-    fun saveToGallery(context: Context, bitmap: Bitmap, prefix: String): Uri? {
-        if (prefix.contains("IA")) {
-        }
+    fun saveToGallery(
+        context: Context,
+        bitmap: Bitmap,
+        prefix: String,
+        sourceExifFile: File? = null
+    ): Uri? {
         val filename = "${prefix}_${System.currentTimeMillis()}.jpg"
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val values = ContentValues().apply {
@@ -1558,6 +1586,9 @@ object MultiFramePhotoProcessor {
             resolver.openOutputStream(uri)?.use { out ->
                 bitmap.compress(Bitmap.CompressFormat.JPEG, 98, out)
             }
+            if (sourceExifFile != null && sourceExifFile.exists()) {
+                copyExifMetadataToUri(context, sourceExifFile, uri, bitmap.width, bitmap.height)
+            }
             values.clear()
             values.put(MediaStore.Images.Media.IS_PENDING, 0)
             resolver.update(uri, values, null, null)
@@ -1573,12 +1604,96 @@ object MultiFramePhotoProcessor {
             FileOutputStream(outFile).use { out ->
                 bitmap.compress(Bitmap.CompressFormat.JPEG, 98, out)
             }
+            if (sourceExifFile != null && sourceExifFile.exists()) {
+                copyExifMetadataToFile(sourceExifFile, outFile, bitmap.width, bitmap.height)
+            }
             val values = ContentValues().apply {
                 put(MediaStore.Images.Media.DATA, outFile.absolutePath)
                 put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
             }
             context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
                 ?: Uri.fromFile(outFile)
+        }
+    }
+
+    private val preservedExifTags = listOf(
+        ExifInterface.TAG_MAKE,
+        ExifInterface.TAG_MODEL,
+        ExifInterface.TAG_DATETIME,
+        ExifInterface.TAG_DATETIME_ORIGINAL,
+        ExifInterface.TAG_DATETIME_DIGITIZED,
+        ExifInterface.TAG_SUBSEC_TIME,
+        ExifInterface.TAG_SUBSEC_TIME_ORIGINAL,
+        ExifInterface.TAG_SUBSEC_TIME_DIGITIZED,
+        ExifInterface.TAG_EXPOSURE_TIME,
+        ExifInterface.TAG_F_NUMBER,
+        ExifInterface.TAG_ISO_SPEED_RATINGS,
+        ExifInterface.TAG_PHOTOGRAPHIC_SENSITIVITY,
+        ExifInterface.TAG_FOCAL_LENGTH,
+        ExifInterface.TAG_FOCAL_LENGTH_IN_35MM_FILM,
+        ExifInterface.TAG_APERTURE_VALUE,
+        ExifInterface.TAG_SHUTTER_SPEED_VALUE,
+        ExifInterface.TAG_EXPOSURE_BIAS_VALUE,
+        ExifInterface.TAG_METERING_MODE,
+        ExifInterface.TAG_FLASH,
+        ExifInterface.TAG_WHITE_BALANCE,
+        ExifInterface.TAG_EXPOSURE_MODE,
+        ExifInterface.TAG_EXPOSURE_PROGRAM,
+        ExifInterface.TAG_COLOR_SPACE,
+        ExifInterface.TAG_GPS_LATITUDE,
+        ExifInterface.TAG_GPS_LATITUDE_REF,
+        ExifInterface.TAG_GPS_LONGITUDE,
+        ExifInterface.TAG_GPS_LONGITUDE_REF,
+        ExifInterface.TAG_GPS_ALTITUDE,
+        ExifInterface.TAG_GPS_ALTITUDE_REF,
+        ExifInterface.TAG_GPS_TIMESTAMP,
+        ExifInterface.TAG_GPS_DATESTAMP
+    )
+
+    private fun copyExifTags(src: ExifInterface, dst: ExifInterface, outWidth: Int, outHeight: Int) {
+        for (tag in preservedExifTags) {
+            val value = src.getAttribute(tag)
+            if (!value.isNullOrEmpty()) {
+                dst.setAttribute(tag, value)
+            }
+        }
+        // Bitmap já foi rotacionado/espelhado antes de salvar; define ORIENTATION_NORMAL
+        dst.setAttribute(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL.toString())
+        dst.setAttribute(ExifInterface.TAG_IMAGE_WIDTH, outWidth.toString())
+        dst.setAttribute(ExifInterface.TAG_IMAGE_LENGTH, outHeight.toString())
+        dst.setAttribute(ExifInterface.TAG_PIXEL_X_DIMENSION, outWidth.toString())
+        dst.setAttribute(ExifInterface.TAG_PIXEL_Y_DIMENSION, outHeight.toString())
+        dst.setAttribute(ExifInterface.TAG_SOFTWARE, "LuminaCam")
+    }
+
+    private fun copyExifMetadataToUri(
+        context: Context,
+        sourceFile: File,
+        targetUri: Uri,
+        outWidth: Int,
+        outHeight: Int
+    ) {
+        runCatching {
+            val srcExif = ExifInterface(sourceFile.absolutePath)
+            context.contentResolver.openFileDescriptor(targetUri, "rw")?.use { pfd ->
+                val dstExif = ExifInterface(pfd.fileDescriptor)
+                copyExifTags(srcExif, dstExif, outWidth, outHeight)
+                dstExif.saveAttributes()
+            }
+        }
+    }
+
+    private fun copyExifMetadataToFile(
+        sourceFile: File,
+        targetFile: File,
+        outWidth: Int,
+        outHeight: Int
+    ) {
+        runCatching {
+            val srcExif = ExifInterface(sourceFile.absolutePath)
+            val dstExif = ExifInterface(targetFile.absolutePath)
+            copyExifTags(srcExif, dstExif, outWidth, outHeight)
+            dstExif.saveAttributes()
         }
     }
 }
