@@ -107,8 +107,6 @@ fun AdvancedCompPhotoSettingsSection(
                 onCheckedChange = { onUpdateConfig(config.copy(aiLowLightEnabled = it)) }
             )
 
-            // Gerenciador real de modelos: download HTTPS, SHA-256, progresso, cancelamento e exclusão
-            AiModelManagerSection()
         }
 
         // 2. Assistente de Composição

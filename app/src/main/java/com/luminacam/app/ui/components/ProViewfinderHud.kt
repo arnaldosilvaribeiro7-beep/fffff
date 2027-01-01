@@ -47,7 +47,7 @@ data class ProTelemetry(
  * Overlays profissionais discretos e leves para o visor (NÃO alteram a foto capturada):
  * - Focus Peaking sutil em azul-claro nas bordas do quadro
  * - Zebra Exposure diagonal sobre altas luzes próximas do estouro
- * - Chips técnicos compactos (HDR Scape, Limpeza IA, SR-IA e NAF apenas se instalados, cena óptica)
+ * - Chips técnicos compactos (MANUAL com ISO/obturador, LIMPEZA, HDR SCAPE, cena óptica)
  */
 @Composable
 fun ProViewfinderHud(
@@ -58,9 +58,11 @@ fun ProViewfinderHud(
     showFocusPeaking: Boolean = false,
     hdrScapeActive: Boolean = false,
     aiCleanupActive: Boolean = false,
-    superResModelReady: Boolean = false,
-    nafnetModelReady: Boolean = false,
+    smartRawActive: Boolean = false,
+    hqRenderActive: Boolean = false,
+    quickCaptureActive: Boolean = false,
     manualExposureActive: Boolean = false,
+    manualReadoutLabel: String? = null,
     modifier: Modifier = Modifier
 ) {
     Box(modifier = modifier.fillMaxSize()) {
@@ -83,13 +85,13 @@ fun ProViewfinderHud(
             }
         }
 
-        // Focus Peaking discreto em azul-claro nos cantos do quadro
+        // Focus Peaking discreto nos cantos do quadro
         if (showFocusPeaking && telemetry.focusPeakingActive) {
             Canvas(modifier = Modifier.fillMaxSize()) {
                 val pad = 18.dp.toPx()
                 val len = 20.dp.toPx()
                 val stroke = 2.dp.toPx()
-                val peakColor = AccentBlue.copy(alpha = 0.78f)
+                val peakColor = AccentBlueLight.copy(alpha = 0.72f)
                 drawLine(peakColor, Offset(pad, pad), Offset(pad + len, pad), stroke)
                 drawLine(peakColor, Offset(pad, pad), Offset(pad, pad + len), stroke)
                 drawLine(peakColor, Offset(size.width - pad, pad), Offset(size.width - pad - len, pad), stroke)
@@ -101,8 +103,8 @@ fun ProViewfinderHud(
             }
         }
 
-        // Badges de status técnico no canto superior esquerdo (independentes e honestos)
-        if (hdrScapeActive || aiCleanupActive || superResModelReady || nafnetModelReady || manualExposureActive) {
+        // Badges discretos e sem bordas no canto superior esquerdo
+        if (hdrScapeActive || aiCleanupActive || smartRawActive || hqRenderActive || quickCaptureActive || manualExposureActive) {
             Row(
                 horizontalArrangement = Arrangement.spacedBy(5.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -112,42 +114,51 @@ fun ProViewfinderHud(
             ) {
                 if (manualExposureActive) {
                     HudBadge(
-                        text = "MANUAL",
-                        textColor = Color(0xFFFFD54F),
-                        bgColor = Color(0xFF2B2106).copy(alpha = 0.85f),
-                        borderColor = Color(0xFFFFD54F).copy(alpha = 0.50f)
+                        text = manualReadoutLabel?.takeIf { it.isNotBlank() } ?: "MANUAL",
+                        textColor = Color(0xFFE5CF72),
+                        bgColor = Color(0xFF1F1B0E).copy(alpha = 0.80f),
+                        borderColor = Color.Transparent,
+                        maxWidthChars = 30
                     )
                 }
-                if (aiCleanupActive) {
+                if (smartRawActive) {
                     HudBadge(
-                        text = "LIMPEZA IA",
-                        textColor = Color(0xFFB3E5FC),
-                        bgColor = Color(0xFF0A2433).copy(alpha = 0.85f),
-                        borderColor = AccentBlue.copy(alpha = 0.55f)
+                        text = "RAW",
+                        textColor = Color(0xFFDDE5EB),
+                        bgColor = Color(0xFF1D2328).copy(alpha = 0.78f),
+                        borderColor = Color.Transparent
+                    )
+                }
+                if (hqRenderActive) {
+                    HudBadge(
+                        text = "HQ",
+                        textColor = Color(0xFFC8D6C6),
+                        bgColor = Color(0xFF1C231D).copy(alpha = 0.78f),
+                        borderColor = Color.Transparent
                     )
                 }
                 if (hdrScapeActive) {
                     HudBadge(
-                        text = "HDR SCAPE",
+                        text = "HDR",
                         textColor = AccentBlueLight,
-                        bgColor = CameraBlueDark.copy(alpha = 0.82f),
-                        borderColor = AccentBlue.copy(alpha = 0.55f)
+                        bgColor = CameraBlueDark.copy(alpha = 0.78f),
+                        borderColor = Color.Transparent
                     )
                 }
-                if (superResModelReady) {
+                if (quickCaptureActive) {
                     HudBadge(
-                        text = "SR-IA",
-                        textColor = Color(0xFF9DF068),
-                        bgColor = Color(0xFF102412).copy(alpha = 0.82f),
-                        borderColor = Color(0xFF9DF068).copy(alpha = 0.45f)
+                        text = "RÁPIDA",
+                        textColor = Color(0xFFD4DCE2),
+                        bgColor = Color(0xFF1A1E22).copy(alpha = 0.78f),
+                        borderColor = Color.Transparent
                     )
                 }
-                if (nafnetModelReady) {
+                if (aiCleanupActive) {
                     HudBadge(
-                        text = "NAF",
-                        textColor = Color(0xFF80CBC4),
-                        bgColor = Color(0xFF0D2421).copy(alpha = 0.82f),
-                        borderColor = Color(0xFF80CBC4).copy(alpha = 0.45f)
+                        text = "LIMPEZA",
+                        textColor = Color(0xFFCFD8DF),
+                        bgColor = Color(0xFF1A1F24).copy(alpha = 0.78f),
+                        borderColor = Color.Transparent
                     )
                 }
             }

@@ -4,7 +4,7 @@ import android.content.SharedPreferences
 
 /**
  * Configuração interna de fotografia computacional, HDR Scape (Snapseed),
- * Limpeza IA de captura única (Real-ESRGAN-x4plus + NAFNet-SIDD-width32) e visor do LuminaCam.
+ * Limpeza rápida de captura única (OpenCV nativo) e visor do LuminaCam.
  */
 data class AdvancedCompPhotoConfig(
     // Otimização óptica de cena (métricas clássicas, sem MobileNetV4)
@@ -12,16 +12,21 @@ data class AdvancedCompPhotoConfig(
     // Desfoque de retrato óptico suave (sem MediaPipe)
     val aiPortraitSegEnabled: Boolean = false,
     val portraitBlurStrength: Float = 0.0f,
-    // Super-Resolução (Real-ESRGAN-x4plus ONNX quando instalado + Lanczos4 fallback)
+    // Super-Resolução óptica rápida (Lanczos-4)
     val aiSuperResEnabled: Boolean = true,
     val extraResolutionMultiplier: Float = 1.0f,
     val aiDenoisingEnabled: Boolean = true,
     val aiLowLightEnabled: Boolean = false,
-    // Limpeza IA — Processamento avançado de captura única (independente de HDR e multi-quadro)
-    // Fluxo obrigatório: Captura única → Super-Resolução (Real-ESRGAN) → NAFNet → Refinamento → Exportação
+    // Limpeza rápida — captura única local em OpenCV
     val aiCleanupEnabled: Boolean = false,
     val aiCleanupKeepOriginalResolution: Boolean = true,
-    // HDR Scape inspirado no Snapseed (tone mapping local real em CIE Lab — independente de Limpeza IA)
+    // Captura Inteligente RAW Multi-Quadro (Camera2 RAW_SENSOR streaming)
+    val smartRawCaptureEnabled: Boolean = false,
+    // Renderização Fotográfica de Alta Qualidade (CIE Lab float32 natural, base para Snapseed)
+    val highQualityRenderingEnabled: Boolean = false,
+    // Captura rápida: dispara imediatamente e processa em segundo plano sem travar o obturador
+    val quickCaptureEnabled: Boolean = false,
+    // HDR Scape inspirado no Snapseed (tone mapping local real em CIE Lab)
     val hdrScapeEnabled: Boolean = false,
     val hdrScapeStrength: Float = 0.55f,
     val hdrScapeDetail: Float = 0.50f,
@@ -38,15 +43,15 @@ data class AdvancedCompPhotoConfig(
     val showFocusPeaking: Boolean = false,
     val showZebraClipping: Boolean = false,
     val showHistogram: Boolean = false,
-    // Estilos Fotográficos
+    // Estilos Fotográficos (removido da UI por solicitação; mantido Natural)
     val photographicStyle: PhotographicStyle = PhotographicStyle.NATURAL,
     val styleIntensity: Float = 1.0f
 ) {
     /**
-     * Limpeza IA é estritamente de captura única e nunca força quadros extras ou bracketing.
+     * Limpeza rápida, Smart RAW e Captura rápida gerenciam sua própria aquisição sem forçar rajada JPEG extra.
      */
     val requiresExtraFrames: Boolean
-        get() = burstFusionEnabled && !aiCleanupEnabled
+        get() = burstFusionEnabled && !aiCleanupEnabled && !smartRawCaptureEnabled && !quickCaptureEnabled
 
     val hasAnyActiveFeature: Boolean
         get() = aiSceneRecognitionEnabled ||
@@ -55,11 +60,11 @@ data class AdvancedCompPhotoConfig(
             aiDenoisingEnabled ||
             aiLowLightEnabled ||
             aiCleanupEnabled ||
+            highQualityRenderingEnabled ||
             hdrScapeEnabled ||
             burstFusionEnabled ||
             adaptiveSharpeningEnabled ||
-            lensCorrectionEnabled ||
-            photographicStyle != PhotographicStyle.NATURAL
+            lensCorrectionEnabled
 
     fun toHdrScapeParams(): HdrScapeParams = HdrScapeParams(
         strength = hdrScapeStrength.coerceIn(0f, 1f),
@@ -79,6 +84,9 @@ data class AdvancedCompPhotoConfig(
         private const val KEY_AI_LOW_LIGHT = "adv_night_mode"
         private const val KEY_AI_CLEANUP_ENABLED = "adv_ai_cleanup_enabled"
         private const val KEY_AI_CLEANUP_KEEP_ORIGINAL = "adv_ai_cleanup_keep_original"
+        private const val KEY_SMART_RAW_CAPTURE = "adv_smart_raw_capture"
+        private const val KEY_HQ_RENDERING = "adv_hq_rendering"
+        private const val KEY_QUICK_CAPTURE = "adv_quick_capture"
         private const val KEY_HDR_SCAPE_ENABLED = "adv_hdr_scape_enabled"
         private const val KEY_HDR_SCAPE_STRENGTH = "adv_hdr_scape_strength"
         private const val KEY_HDR_SCAPE_DETAIL = "adv_hdr_scape_detail"
@@ -95,7 +103,6 @@ data class AdvancedCompPhotoConfig(
         private const val KEY_STYLE_INT = "adv_style_int"
 
         fun load(prefs: SharedPreferences): AdvancedCompPhotoConfig {
-            val styleName = prefs.getString(KEY_PHOTO_STYLE, PhotographicStyle.NATURAL.name)
             return AdvancedCompPhotoConfig(
                 aiSceneRecognitionEnabled = prefs.getBoolean(KEY_AI_SCENE, true),
                 aiPortraitSegEnabled = prefs.getBoolean(KEY_AI_PORTRAIT, false),
@@ -106,6 +113,9 @@ data class AdvancedCompPhotoConfig(
                 aiLowLightEnabled = prefs.getBoolean(KEY_AI_LOW_LIGHT, false),
                 aiCleanupEnabled = prefs.getBoolean(KEY_AI_CLEANUP_ENABLED, false),
                 aiCleanupKeepOriginalResolution = prefs.getBoolean(KEY_AI_CLEANUP_KEEP_ORIGINAL, true),
+                smartRawCaptureEnabled = prefs.getBoolean(KEY_SMART_RAW_CAPTURE, false),
+                highQualityRenderingEnabled = prefs.getBoolean(KEY_HQ_RENDERING, false),
+                quickCaptureEnabled = prefs.getBoolean(KEY_QUICK_CAPTURE, false),
                 hdrScapeEnabled = prefs.getBoolean(KEY_HDR_SCAPE_ENABLED, false),
                 hdrScapeStrength = prefs.getFloat(KEY_HDR_SCAPE_STRENGTH, 0.55f).coerceIn(0f, 1f),
                 hdrScapeDetail = prefs.getFloat(KEY_HDR_SCAPE_DETAIL, 0.50f).coerceIn(0f, 1f),
@@ -119,8 +129,8 @@ data class AdvancedCompPhotoConfig(
                 showFocusPeaking = prefs.getBoolean(KEY_FOCUS_PEAKING, false),
                 showZebraClipping = prefs.getBoolean(KEY_SHOW_ZEBRA, false),
                 showHistogram = false,
-                photographicStyle = PhotographicStyle.entries.firstOrNull { it.name == styleName } ?: PhotographicStyle.NATURAL,
-                styleIntensity = prefs.getFloat(KEY_STYLE_INT, 1.0f).coerceIn(0f, 1.5f)
+                photographicStyle = PhotographicStyle.NATURAL,
+                styleIntensity = 1.0f
             )
         }
 
@@ -135,6 +145,9 @@ data class AdvancedCompPhotoConfig(
                 .putBoolean(KEY_AI_LOW_LIGHT, config.aiLowLightEnabled)
                 .putBoolean(KEY_AI_CLEANUP_ENABLED, config.aiCleanupEnabled)
                 .putBoolean(KEY_AI_CLEANUP_KEEP_ORIGINAL, config.aiCleanupKeepOriginalResolution)
+                .putBoolean(KEY_SMART_RAW_CAPTURE, config.smartRawCaptureEnabled)
+                .putBoolean(KEY_HQ_RENDERING, config.highQualityRenderingEnabled)
+                .putBoolean(KEY_QUICK_CAPTURE, config.quickCaptureEnabled)
                 .putBoolean(KEY_HDR_SCAPE_ENABLED, config.hdrScapeEnabled)
                 .putFloat(KEY_HDR_SCAPE_STRENGTH, config.hdrScapeStrength.coerceIn(0f, 1f))
                 .putFloat(KEY_HDR_SCAPE_DETAIL, config.hdrScapeDetail.coerceIn(0f, 1f))
@@ -147,8 +160,8 @@ data class AdvancedCompPhotoConfig(
                 .putBoolean(KEY_LENS_CORR, config.lensCorrectionEnabled)
                 .putBoolean(KEY_FOCUS_PEAKING, config.showFocusPeaking)
                 .putBoolean(KEY_SHOW_ZEBRA, config.showZebraClipping)
-                .putString(KEY_PHOTO_STYLE, config.photographicStyle.name)
-                .putFloat(KEY_STYLE_INT, config.styleIntensity.coerceIn(0f, 1.5f))
+                .putString(KEY_PHOTO_STYLE, PhotographicStyle.NATURAL.name)
+                .putFloat(KEY_STYLE_INT, 1.0f)
                 .apply()
         }
     }

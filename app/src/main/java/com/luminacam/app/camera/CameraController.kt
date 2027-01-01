@@ -99,6 +99,8 @@ class CameraController(private val context: Context) {
     private var currentFlashMode: FlashMode = FlashMode.OFF
     private var currentSensorCaps: SensorCapabilities? = null
     private var activeSettings: CameraSettingsState = CameraSettingsState()
+    private var lastAppliedExposureMode: ExposureControlMode? = null
+    private var lastAppliedEvNormalized: Float = Float.NaN
     private var bindGeneration: Long = 0L
     private var lastFeedbackSentMs: Long = 0L
     private var hardwareFeedbackListener: ((CameraHardwareFeedback) -> Unit)? = null
@@ -139,6 +141,8 @@ class CameraController(private val context: Context) {
         currentSensorCaps = sensorCaps
         val clampedSettings = settingsState.clampedFor(sensorCaps)
         activeSettings = clampedSettings
+        lastAppliedExposureMode = null
+        lastAppliedEvNormalized = Float.NaN
         onCapabilitiesReady(sensorCaps)
 
         // Inicializa integração Magisk (otimizações de captura) uma única vez
@@ -251,13 +255,17 @@ class CameraController(private val context: Context) {
                         analysis
                     )
                 } else {
+                    val captureMode = if (activeSettings.isManualExposure) {
+                        // Evita hooks multi-frame/ZSL do HAL3 que ignoram AE_MODE_OFF em modo manual
+                        ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY
+                    } else {
+                        ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY
+                    }
                     val captureBuilder = ImageCapture.Builder()
-                        .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
+                        .setCaptureMode(captureMode)
                         .setJpegQuality(98)
                         .setFlashMode(mapFlashMode(effectiveFlash))
 
-                    // Correção crítica: aplica EXATAMENTE as mesmas opções Camera2 (inclusive
-                    // AE_MODE_OFF, ISO, Obturador, AWB lock, AF mode) na captura final!
                     val captureExtender = Camera2Interop.Extender(captureBuilder)
                     applyCamera2Options(captureExtender, sensorCaps, activeSettings)
 
@@ -287,7 +295,13 @@ class CameraController(private val context: Context) {
                 runCatching {
                     provider.unbindAll()
                     val fallbackBuilder = ImageCapture.Builder()
-                        .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
+                        .setCaptureMode(
+                            if (activeSettings.isManualExposure) {
+                                ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY
+                            } else {
+                                ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY
+                            }
+                        )
                         .setJpegQuality(98)
                         .setFlashMode(mapFlashMode(effectiveFlash))
                     val fallbackExtender = Camera2Interop.Extender(fallbackBuilder)
@@ -310,13 +324,17 @@ class CameraController(private val context: Context) {
 
     /**
      * Atualiza parâmetros manuais/automáticos AO VIVO via Camera2CameraControl
-     * sem derrubar/recriar a sessão de câmera. Evita resets de ISO/obturador.
+     * (fonte autoritativa única para visor e captura final).
+     * Não chama enableTorch nem mexe em flashMode a cada movimento do slider
+     * para evitar resets do HAL3.
      */
     @OptIn(ExperimentalCamera2Interop::class)
     fun applySettingsLive(settingsState: CameraSettingsState) {
         val caps = currentSensorCaps
         val clamped = settingsState.clampedFor(caps)
         if (clamped.stateVersion < activeSettings.stateVersion) return
+        val modeChanged = lastAppliedExposureMode != clamped.exposureMode
+        val evChanged = kotlin.math.abs(clamped.requestedExposureCompNormalized - lastAppliedEvNormalized) > 0.005f
         activeSettings = clamped
 
         val cam = camera ?: return
@@ -324,21 +342,38 @@ class CameraController(private val context: Context) {
 
         if (clamped.isManualExposure && caps?.isoRange != null && caps.exposureTimeRangeNs != null) {
             val shutterNs = clamped.requestedShutterNsFor(caps)
+            val minFrameDurationNs = maxOf(shutterNs, 33_333_333L)
             optionsBuilder
+                .setCaptureRequestOption(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
                 .setCaptureRequestOption(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
+                .setCaptureRequestOption(CaptureRequest.CONTROL_AE_LOCK, false)
                 .setCaptureRequestOption(CaptureRequest.SENSOR_SENSITIVITY, clamped.requestedIso)
                 .setCaptureRequestOption(CaptureRequest.SENSOR_EXPOSURE_TIME, shutterNs)
-                .setCaptureRequestOption(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, 0)
-            // Garante que o flash/tocha não reative AE durante modo manual
-            imageCapture?.flashMode = ImageCapture.FLASH_MODE_OFF
-            if (cam.cameraInfo.hasFlashUnit()) {
-                runCatching { cam.cameraControl.enableTorch(false) }
+                .setCaptureRequestOption(CaptureRequest.SENSOR_FRAME_DURATION, minFrameDurationNs)
+
+            // Só desliga flash/tocha na transição para MANUAL (nunca a cada tick do slider!)
+            if (modeChanged) {
+                imageCapture?.flashMode = ImageCapture.FLASH_MODE_OFF
+                if (cam.cameraInfo.hasFlashUnit()) {
+                    runCatching { cam.cameraControl.enableTorch(false) }
+                }
+                // Zera EV no CameraX uma única vez para não conflitar com AE_MODE_OFF
+                runCatching { cam.cameraControl.setExposureCompensationIndex(0) }
             }
         } else {
-            optionsBuilder.setCaptureRequestOption(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
-            imageCapture?.flashMode = mapFlashMode(currentFlashMode)
-            applyExposureCompIndexInternal(cam, clamped.requestedExposureCompNormalized)
+            optionsBuilder
+                .setCaptureRequestOption(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
+                .setCaptureRequestOption(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+            if (modeChanged) {
+                imageCapture?.flashMode = mapFlashMode(currentFlashMode)
+            }
+            if (modeChanged || evChanged) {
+                applyExposureCompIndexInternal(cam, clamped.requestedExposureCompNormalized)
+            }
         }
+
+        lastAppliedExposureMode = clamped.exposureMode
+        lastAppliedEvNormalized = clamped.requestedExposureCompNormalized
 
         if (caps?.supportsAwbLock == true) {
             optionsBuilder.setCaptureRequestOption(
@@ -463,14 +498,17 @@ class CameraController(private val context: Context) {
             )
         }
         if (settings.isManualExposure && sensorCaps?.isoRange != null && sensorCaps.exposureTimeRangeNs != null) {
-            val shutterNs = settings.requestedShutterNsFor(sensorCaps)
+            // Apenas trava AE_MODE_OFF na criação da sessão. Os valores dinâmicos de ISO,
+            // obturador e frame duration são mantidos exclusivamente via Camera2CameraControl
+            // para evitar conflito com valores antigos gravados no builder.
+            extender.setCaptureRequestOption(
+                CaptureRequest.CONTROL_MODE,
+                CaptureRequest.CONTROL_MODE_AUTO
+            )
             extender.setCaptureRequestOption(
                 CaptureRequest.CONTROL_AE_MODE,
                 CaptureRequest.CONTROL_AE_MODE_OFF
             )
-            extender.setCaptureRequestOption(CaptureRequest.SENSOR_SENSITIVITY, settings.requestedIso)
-            extender.setCaptureRequestOption(CaptureRequest.SENSOR_EXPOSURE_TIME, shutterNs)
-            extender.setCaptureRequestOption(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, 0)
         }
     }
 

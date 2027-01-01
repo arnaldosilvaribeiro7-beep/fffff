@@ -3,9 +3,9 @@ package com.luminacam.app.ui
 import android.content.Context
 import android.graphics.Bitmap
 import android.widget.Toast
+import android.view.Surface
 import androidx.camera.view.PreviewView
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -28,14 +28,16 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CropPortrait
 import androidx.compose.material.icons.rounded.FlashAuto
 import androidx.compose.material.icons.rounded.FlashOff
 import androidx.compose.material.icons.rounded.FlashOn
 import androidx.compose.material.icons.rounded.FlipCameraAndroid
+import androidx.compose.material.icons.rounded.GridOn
 import androidx.compose.material.icons.rounded.HdrStrong
-import androidx.compose.material.icons.rounded.Palette
+import androidx.compose.material.icons.rounded.RawOn
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Timer
 import androidx.compose.material3.DropdownMenu
@@ -61,6 +63,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -71,9 +74,6 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.luminacam.app.ai.CompositionAssistant
 import com.luminacam.app.ai.LocalCompositionAnalyzer
-import com.luminacam.app.ai.ModelInstallState
-import com.luminacam.app.ai.NeuralModelManager
-import com.luminacam.app.ai.NeuralModelSpec
 import com.luminacam.app.ai.OnDeviceAiEngine
 import com.luminacam.app.camera.CameraCapabilities
 import com.luminacam.app.camera.CameraController
@@ -84,6 +84,7 @@ import com.luminacam.app.camera.FocusControlMode
 import com.luminacam.app.camera.HorizonSensor
 import com.luminacam.app.camera.RootCameraStatus
 import com.luminacam.app.camera.RootCameraTuner
+import com.luminacam.app.camera.SmartRawCaptureEngine
 import com.luminacam.app.camera.WhiteBalanceControlMode
 import com.luminacam.app.model.AspectRatioMode
 import com.luminacam.app.model.CameraMode
@@ -101,7 +102,6 @@ import com.luminacam.app.processing.MultiFramePhotoProcessor
 import com.luminacam.app.ui.components.AiCoachSuggestionBar
 import com.luminacam.app.ui.components.CameraModeSelectorRow
 import com.luminacam.app.ui.components.CameraTopBar
-import com.luminacam.app.ui.components.CinematicEffectPanel
 import com.luminacam.app.ui.components.PhotoPreviewDialog
 import com.luminacam.app.ui.components.PhotoThumbnailButton
 import com.luminacam.app.ui.components.ProTelemetry
@@ -123,24 +123,18 @@ import kotlinx.coroutines.launch
 
 private const val PREFS_NAME = "luminacam_prefs"
 private const val KEY_THEME_FILTER = "theme_filter"
-private const val KEY_CINEMATIC_EFFECT = "cinematic_effect"
 private const val KEY_ASPECT_RATIO = "aspect_ratio"
 private const val KEY_FLASH_MODE = "flash_mode"
 private const val KEY_TIMER_MODE = "timer_mode"
 private const val KEY_SHOW_GRID = "show_grid"
-private const val KEY_EXPOSURE_COMP = "exposure_comp"
-private const val KEY_MANUAL_EXP_ENABLED = "manual_exp_enabled"
-private const val KEY_MANUAL_ISO = "manual_iso"
-private const val KEY_MANUAL_SHUTTER_MS = "manual_shutter_ms"
 private const val KEY_ROOT_CAMERA_ENABLED = "root_camera_enabled"
-private const val PREFS_AI = "ai_prefs"
-private const val KEY_AI_AUTO_DOWNLOAD = "ai_auto_download"
 private const val KEY_SMART_ANTI_BLUR = "smart_anti_blur_enabled"
 
 @Composable
 fun CameraScreen() {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
+    val currentView = LocalView.current
     val scope = rememberCoroutineScope()
 
     val prefs = remember { context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE) }
@@ -200,10 +194,6 @@ fun CameraScreen() {
     var rootCameraEnabled by remember { mutableStateOf(prefs.getBoolean(KEY_ROOT_CAMERA_ENABLED, false)) }
     var rootStatus by remember { mutableStateOf<RootCameraStatus?>(null) }
     var advancedConfig by remember { mutableStateOf(AdvancedCompPhotoConfig.load(prefs)) }
-    var aiAutoDownload by remember {
-        val aiPrefs = context.getSharedPreferences(PREFS_AI, Context.MODE_PRIVATE)
-        mutableStateOf(aiPrefs.getBoolean(KEY_AI_AUTO_DOWNLOAD, false))
-    }
     var proTelemetry by remember { mutableStateOf(ProTelemetry()) }
 
     fun updateCameraSettings(transform: CameraSettingsState.() -> CameraSettingsState) {
@@ -213,50 +203,30 @@ fun CameraScreen() {
         cameraController.applySettingsLive(next)
     }
 
-    fun checkModelInstalled(spec: NeuralModelSpec): Boolean {
-        return runCatching {
-            NeuralModelManager.inspectModels(context)
-                .firstOrNull { it.spec == spec }
-                ?.installState == ModelInstallState.INSTALLED_READY
-        }.getOrDefault(false)
-    }
-    var isSrModelInstalled by remember { mutableStateOf(checkModelInstalled(NeuralModelSpec.REAL_ESRGAN_X4PLUS)) }
-    var isNafnetModelInstalled by remember { mutableStateOf(checkModelInstalled(NeuralModelSpec.NAFNET_SIDD_WIDTH32)) }
-
-    LaunchedEffect(rootCameraEnabled) {
+    LaunchedEffect(rootCameraEnabled, advancedConfig.smartRawCaptureEnabled) {
         rootStatus = if (rootCameraEnabled) {
-            RootCameraTuner.applyRootCameraTuning(freezeActive = false)
+            RootCameraTuner.applyRootCameraTuning(
+                freezeActive = false,
+                rawCapturePreferred = advancedConfig.smartRawCaptureEnabled
+            )
         } else {
             null
         }
     }
 
     var rawRebindTrigger by remember { mutableIntStateOf(0) }
+    var backgroundSavingCount by remember { mutableIntStateOf(0) }
     var showSettings by remember { mutableStateOf(false) }
     var showPhotoPreview by remember { mutableStateOf(false) }
-    var showEffectsPanel by remember { mutableStateOf(false) }
-    var selectedEffect by remember {
-        val savedId = prefs.getString(KEY_CINEMATIC_EFFECT, CinematicEffect.ORIGINAL.id)
-        mutableStateOf(CinematicEffect.byId(savedId))
-    }
 
-    LaunchedEffect(showSettings) {
-        if (!showSettings) {
-            val aiPrefs = context.getSharedPreferences(PREFS_AI, Context.MODE_PRIVATE)
-            aiAutoDownload = aiPrefs.getBoolean(KEY_AI_AUTO_DOWNLOAD, false)
-            isSrModelInstalled = checkModelInstalled(NeuralModelSpec.REAL_ESRGAN_X4PLUS)
-            isNafnetModelInstalled = checkModelInstalled(NeuralModelSpec.NAFNET_SIDD_WIDTH32)
-        }
-    }
-
-    // Rebind apenas quando muda lente, modo, flash ou alternância AUTO↔MANUAL (sliders usam applySettingsLive!)
+    // Rebind APENAS quando muda lente, modo, flash ou alternância AUTO↔MANUAL.
+    // ISO, obturador, EV, trava de foco e trava de AWB são atualizados ao vivo via applySettingsLive()
+    // sem derrubar a sessão nem causar resets no HAL3.
     LaunchedEffect(
         useFrontCamera,
         cameraMode,
         flashMode,
         cameraSettings.exposureMode,
-        cameraSettings.focusMode,
-        cameraSettings.whiteBalanceMode,
         rawRebindTrigger
     ) {
         val activeCaps = sensorCaps ?: CameraCapabilities.inspect(context, useFrontCamera)
@@ -359,7 +329,71 @@ fun CameraScreen() {
         Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
     }
 
+    fun toggleSmartRaw() {
+        val enabling = !advancedConfig.smartRawCaptureEnabled
+        if (enabling) {
+            val info = SmartRawCaptureEngine.inspectRawSupport(context, useFrontCamera)
+            if (!info.isSupported) {
+                Toast.makeText(
+                    context,
+                    "Sensor sem RAW_SENSOR: ${info.statusLabel}",
+                    Toast.LENGTH_SHORT
+                ).show()
+            } else {
+                Toast.makeText(
+                    context,
+                    "Captura Inteligente RAW ativada (${info.width}×${info.height})",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        } else {
+            Toast.makeText(context, "Captura Inteligente RAW desativada", Toast.LENGTH_SHORT).show()
+        }
+        val next = advancedConfig.copy(smartRawCaptureEnabled = enabling)
+        advancedConfig = next
+        AdvancedCompPhotoConfig.save(prefs, next)
+    }
+
+    fun toggleHqRendering() {
+        val next = advancedConfig.copy(highQualityRenderingEnabled = !advancedConfig.highQualityRenderingEnabled)
+        advancedConfig = next
+        AdvancedCompPhotoConfig.save(prefs, next)
+        val msg = if (next.highQualityRenderingEnabled) {
+            "Renderização HQ ativada"
+        } else {
+            "Renderização HQ desativada"
+        }
+        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+    }
+
+    fun toggleQuickCapture() {
+        val next = advancedConfig.copy(quickCaptureEnabled = !advancedConfig.quickCaptureEnabled)
+        advancedConfig = next
+        AdvancedCompPhotoConfig.save(prefs, next)
+        val msg = if (next.quickCaptureEnabled) {
+            "Captura rápida ativada (salva em segundo plano)"
+        } else {
+            "Captura rápida desativada"
+        }
+        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+    }
+
+    fun toggleGrid() {
+        val next = !showGrid
+        showGrid = next
+        prefs.edit().putBoolean(KEY_SHOW_GRID, next).apply()
+    }
+
     fun cycleFlash() {
+        // Evita rebind e interferência no modo manual ISO/obturador
+        if (cameraSettings.isManualExposure) {
+            Toast.makeText(
+                context,
+                "Flash desativado enquanto ISO/obturador manual estiver ativo",
+                Toast.LENGTH_SHORT
+            ).show()
+            return
+        }
         val entries = FlashMode.entries
         flashMode = entries[(flashMode.ordinal + 1) % entries.size]
         prefs.edit().putString(KEY_FLASH_MODE, flashMode.name).apply()
@@ -440,11 +474,183 @@ fun CameraScreen() {
                 }
             }
 
-            // Limpeza IA é estritamente de CAPTURA ÚNICA: nunca força rajada, bracketing ou quadros extras.
-            val shouldUseBurst = !advancedConfig.aiCleanupEnabled &&
-                (currentZoom >= 1.5f || advancedConfig.requiresExtraFrames)
+            val snapshotConfig = advancedConfig
+            val snapshotLibPatcher = libPatcher
+            val snapshotAspectRatio = aspectRatio
+            val snapshotFront = useFrontCamera
+            val snapshotMode = cameraMode
+            val snapshotZoom = currentZoom
+            val snapshotTheme = themeFilter
+            val snapshotSettings = cameraSettings
+            val snapshotCaps = sensorCaps
+            val displayRotation = currentView.display?.rotation ?: Surface.ROTATION_0
+
+            // 1. Tenta Captura Inteligente RAW (Camera2 RAW_SENSOR streaming) quando habilitada
+            var handledByRaw = false
+            if (snapshotConfig.smartRawCaptureEnabled) {
+                val rawInfo = SmartRawCaptureEngine.inspectRawSupport(context, snapshotFront)
+                if (rawInfo.isSupported) {
+                    captureState = CaptureProgressState.CapturingFrames(0, 1, "Preparando sensor RAW...")
+                    cameraController.unbindForRawCapture()
+                    val rawResult = try {
+                        SmartRawCaptureEngine.captureAndFuse(
+                            context = context,
+                            isFrontCamera = snapshotFront,
+                            displayRotation = displayRotation,
+                            estimatedMeanLuma = latestSceneMetrics.averageLuma,
+                            manualSettings = snapshotSettings,
+                            sensorCaps = snapshotCaps,
+                            onProgress = { msg ->
+                                captureState = CaptureProgressState.CapturingFrames(0, 1, msg)
+                            }
+                        )
+                    } finally {
+                        rawRebindTrigger++
+                    }
+
+                    if (rawResult != null) {
+                        handledByRaw = true
+                        val modeLabel = buildString {
+                            append(if (snapshotMode == CameraMode.PORTRAIT) "Retrato" else "Foto")
+                            append(" • RAW (${rawResult.framesFused}q)")
+                            if (snapshotConfig.highQualityRenderingEnabled) append(" • HQ")
+                            if (snapshotConfig.hdrScapeEnabled) append(" • HDR")
+                        }
+                        if (snapshotConfig.quickCaptureEnabled) {
+                            captureState = CaptureProgressState.Idle
+                            backgroundSavingCount++
+                            scope.launch {
+                                try {
+                                    val savedUri = MultiFramePhotoProcessor.processFusedRawAndSave(
+                                        context = context,
+                                        fusedRawBitmap = rawResult.bitmap,
+                                        rawExifMeta = rawResult.exifMeta,
+                                        cameraMode = snapshotMode,
+                                        aspectRatioMode = snapshotAspectRatio,
+                                        libPatcher = snapshotLibPatcher,
+                                        isFrontCamera = snapshotFront,
+                                        zoomRatio = snapshotZoom,
+                                        advancedConfig = snapshotConfig
+                                    )
+                                    if (savedUri != null) {
+                                        lastPhoto = CapturedPhoto(
+                                            uri = savedUri,
+                                            frameCount = rawResult.framesFused,
+                                            timestampMillis = System.currentTimeMillis(),
+                                            modeLabel = modeLabel
+                                        )
+                                        Toast.makeText(
+                                            context,
+                                            "RAW salvo (${rawResult.framesFused}/${rawResult.framesCaptured} quadros)",
+                                            Toast.LENGTH_SHORT
+                                        ).show()
+                                    }
+                                } finally {
+                                    backgroundSavingCount = (backgroundSavingCount - 1).coerceAtLeast(0)
+                                }
+                            }
+                        } else {
+                            captureState = CaptureProgressState.ProcessingPhoto("Finalizando fotografia RAW...")
+                            val savedUri = MultiFramePhotoProcessor.processFusedRawAndSave(
+                                context = context,
+                                fusedRawBitmap = rawResult.bitmap,
+                                rawExifMeta = rawResult.exifMeta,
+                                cameraMode = snapshotMode,
+                                aspectRatioMode = snapshotAspectRatio,
+                                libPatcher = snapshotLibPatcher,
+                                isFrontCamera = snapshotFront,
+                                zoomRatio = snapshotZoom,
+                                advancedConfig = snapshotConfig,
+                                onProgress = { stage ->
+                                    captureState = CaptureProgressState.ProcessingPhoto(stage)
+                                }
+                            )
+                            if (savedUri != null) {
+                                lastPhoto = CapturedPhoto(
+                                    uri = savedUri,
+                                    frameCount = rawResult.framesFused,
+                                    timestampMillis = System.currentTimeMillis(),
+                                    modeLabel = modeLabel
+                                )
+                                Toast.makeText(
+                                    context,
+                                    "RAW salvo (${rawResult.framesFused}/${rawResult.framesCaptured} quadros)",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            }
+                            captureState = CaptureProgressState.Idle
+                        }
+                    } else {
+                        Toast.makeText(
+                            context,
+                            "RAW indisponível neste sensor — usando captura compatível",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                        delay(350L)
+                    }
+                } else {
+                    Toast.makeText(
+                        context,
+                        "RAW indisponível (${rawInfo.statusLabel}) — usando captura compatível",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+            }
+
+            if (handledByRaw) return@launch
+
+            // 2. Captura rápida: dispara imediatamente e processa em segundo plano liberando o obturador
+            if (snapshotConfig.quickCaptureEnabled) {
+                captureState = CaptureProgressState.CapturingFrames(1, 1, "Captura rápida")
+                val singleFile = cameraController.captureSingleHighResFile()
+                captureState = CaptureProgressState.Idle
+                if (singleFile != null) {
+                    val modeLabel = buildString {
+                        append(if (snapshotMode == CameraMode.PORTRAIT) "Retrato" else "Foto")
+                        append(" • Rápida")
+                        if (snapshotConfig.highQualityRenderingEnabled) append(" • HQ")
+                        if (snapshotConfig.hdrScapeEnabled) append(" • HDR")
+                    }
+                    backgroundSavingCount++
+                    scope.launch {
+                        try {
+                            val savedUri = MultiFramePhotoProcessor.processAndSave(
+                                context = context,
+                                frameFiles = listOf(singleFile),
+                                cameraMode = snapshotMode,
+                                aspectRatioMode = snapshotAspectRatio,
+                                isFrontCamera = snapshotFront,
+                                libPatcher = snapshotLibPatcher,
+                                zoomRatio = snapshotZoom,
+                                themeFilter = snapshotTheme,
+                                advancedConfig = snapshotConfig,
+                                cinematicEffect = CinematicEffect.ORIGINAL,
+                                autoDownloadAuthorized = false
+                            )
+                            if (savedUri != null) {
+                                lastPhoto = CapturedPhoto(
+                                    uri = savedUri,
+                                    frameCount = 1,
+                                    timestampMillis = System.currentTimeMillis(),
+                                    modeLabel = modeLabel
+                                )
+                                Toast.makeText(context, "Foto salva na Galeria", Toast.LENGTH_SHORT).show()
+                            }
+                        } finally {
+                            backgroundSavingCount = (backgroundSavingCount - 1).coerceAtLeast(0)
+                        }
+                    }
+                } else {
+                    Toast.makeText(context, "Falha ao capturar foto", Toast.LENGTH_SHORT).show()
+                }
+                return@launch
+            }
+
+            // 3. Fluxo padrão CameraX (captura única, limpeza rápida ou fusão multi-quadro)
+            val shouldUseBurst = !snapshotConfig.aiCleanupEnabled &&
+                (snapshotZoom >= 1.5f || snapshotConfig.requiresExtraFrames)
             if (!shouldUseBurst) {
-                val singleFile = if (!advancedConfig.aiCleanupEnabled && smartAntiBlurEnabled) {
+                val singleFile = if (!snapshotConfig.aiCleanupEnabled && smartAntiBlurEnabled) {
                     captureState = CaptureProgressState.CapturingFrames(0, 3, "Captura inteligente")
                     cameraController.captureSmartSharpestFile(frameCount = 3) { done, total ->
                         captureState = CaptureProgressState.CapturingFrames(done, total, "Captura inteligente")
@@ -453,35 +659,36 @@ fun CameraScreen() {
                     captureState = CaptureProgressState.CapturingFrames(
                         1,
                         1,
-                        if (advancedConfig.aiCleanupEnabled) "Captura única (Limpeza IA)" else "Capturando foto"
+                        if (snapshotConfig.aiCleanupEnabled) "Captura única (Limpeza rápida)" else "Capturando foto"
                     )
                     cameraController.captureSingleHighResFile()
                 }
                 if (singleFile != null) {
                     captureState = CaptureProgressState.ProcessingPhoto(
-                        if (advancedConfig.aiCleanupEnabled) "Iniciando Limpeza IA..." else "Processando imagem..."
+                        if (snapshotConfig.aiCleanupEnabled) "Aplicando limpeza rápida..." else "Processando imagem..."
                     )
                     val savedUri = MultiFramePhotoProcessor.processAndSave(
                         context = context,
                         frameFiles = listOf(singleFile),
-                        cameraMode = cameraMode,
-                        aspectRatioMode = aspectRatio,
-                        isFrontCamera = useFrontCamera,
-                        libPatcher = libPatcher,
-                        zoomRatio = currentZoom,
-                        themeFilter = themeFilter,
-                        advancedConfig = advancedConfig,
-                        cinematicEffect = selectedEffect,
+                        cameraMode = snapshotMode,
+                        aspectRatioMode = snapshotAspectRatio,
+                        isFrontCamera = snapshotFront,
+                        libPatcher = snapshotLibPatcher,
+                        zoomRatio = snapshotZoom,
+                        themeFilter = snapshotTheme,
+                        advancedConfig = snapshotConfig,
+                        cinematicEffect = CinematicEffect.ORIGINAL,
                         onProgress = { stage ->
                             captureState = CaptureProgressState.ProcessingPhoto(stage)
                         },
-                        autoDownloadAuthorized = aiAutoDownload
+                        autoDownloadAuthorized = false
                     )
                     if (savedUri != null) {
                         val modeLabel = buildString {
-                            append(if (cameraMode == CameraMode.PORTRAIT) "Retrato" else "Foto")
-                            if (advancedConfig.aiCleanupEnabled) append(" • Limpeza IA")
-                            if (advancedConfig.hdrScapeEnabled) append(" • HDR Scape")
+                            append(if (snapshotMode == CameraMode.PORTRAIT) "Retrato" else "Foto")
+                            if (snapshotConfig.highQualityRenderingEnabled) append(" • HQ")
+                            if (snapshotConfig.aiCleanupEnabled) append(" • Limpeza")
+                            if (snapshotConfig.hdrScapeEnabled) append(" • HDR Scape")
                         }
                         lastPhoto = CapturedPhoto(
                             uri = savedUri,
@@ -494,7 +701,7 @@ fun CameraScreen() {
                 }
                 captureState = CaptureProgressState.Idle
             } else {
-                val plannedFrames = if (currentZoom >= 2.0f) 6 else 4
+                val plannedFrames = if (snapshotZoom >= 2.0f) 6 else 4
                 val capLabel = "Capturando quadros"
                 captureState = CaptureProgressState.CapturingFrames(0, plannedFrames, capLabel)
                 val burstFiles = cameraController.captureAdvancedBurstFiles(
@@ -512,21 +719,22 @@ fun CameraScreen() {
                 val savedUri = MultiFramePhotoProcessor.processAndSave(
                     context = context,
                     frameFiles = burstFiles,
-                    cameraMode = cameraMode,
-                    aspectRatioMode = aspectRatio,
-                    isFrontCamera = useFrontCamera,
-                    libPatcher = libPatcher,
-                    zoomRatio = currentZoom,
-                    themeFilter = themeFilter,
-                    advancedConfig = advancedConfig,
-                    cinematicEffect = selectedEffect,
+                    cameraMode = snapshotMode,
+                    aspectRatioMode = snapshotAspectRatio,
+                    isFrontCamera = snapshotFront,
+                    libPatcher = snapshotLibPatcher,
+                    zoomRatio = snapshotZoom,
+                    themeFilter = snapshotTheme,
+                    advancedConfig = snapshotConfig,
+                    cinematicEffect = CinematicEffect.ORIGINAL,
                     onProgress = { stage -> captureState = CaptureProgressState.ProcessingPhoto(stage) },
-                    autoDownloadAuthorized = aiAutoDownload
+                    autoDownloadAuthorized = false
                 )
                 if (savedUri != null) {
                     val modeLabel = buildString {
-                        append(if (cameraMode == CameraMode.PORTRAIT) "Retrato" else "Foto")
-                        if (advancedConfig.hdrScapeEnabled) append(" • HDR Scape")
+                        append(if (snapshotMode == CameraMode.PORTRAIT) "Retrato" else "Foto")
+                        if (snapshotConfig.highQualityRenderingEnabled) append(" • HQ")
+                        if (snapshotConfig.hdrScapeEnabled) append(" • HDR Scape")
                     }
                     lastPhoto = CapturedPhoto(
                         uri = savedUri,
@@ -584,11 +792,6 @@ fun CameraScreen() {
                         modifier = fitModifier
                             .clip(RoundedCornerShape(18.dp))
                             .background(Color(0xFF0A0A0C))
-                            .border(
-                                width = 1.dp,
-                                color = Color.White.copy(alpha = 0.06f),
-                                shape = RoundedCornerShape(18.dp)
-                            )
                     ) {
                         movablePreviewSurface()
 
@@ -652,6 +855,12 @@ fun CameraScreen() {
                             )
                         }
 
+                        val manualReadout = if (cameraSettings.isManualExposure) {
+                            val shownIso = hardwareFeedback.acceptedIso ?: cameraSettings.requestedIso
+                            val shownMs = hardwareFeedback.acceptedShutterMs ?: cameraSettings.requestedShutterMs
+                            String.format(java.util.Locale.US, "M • ISO %d • %.1f ms", shownIso, shownMs)
+                        } else null
+
                         ProViewfinderHud(
                             showHistogram = false,
                             showZebraClipping = advancedConfig.showZebraClipping,
@@ -659,11 +868,28 @@ fun CameraScreen() {
                             showSceneBadge = advancedConfig.aiSceneRecognitionEnabled,
                             hdrScapeActive = advancedConfig.hdrScapeEnabled,
                             aiCleanupActive = advancedConfig.aiCleanupEnabled,
-                            superResModelReady = (advancedConfig.aiSuperResEnabled || advancedConfig.aiCleanupEnabled) && isSrModelInstalled,
-                            nafnetModelReady = advancedConfig.aiCleanupEnabled && isNafnetModelInstalled,
+                            smartRawActive = advancedConfig.smartRawCaptureEnabled,
+                            hqRenderActive = advancedConfig.highQualityRenderingEnabled,
+                            quickCaptureActive = advancedConfig.quickCaptureEnabled,
                             manualExposureActive = cameraSettings.isManualExposure,
+                            manualReadoutLabel = manualReadout,
                             telemetry = proTelemetry
                         )
+
+                        if (backgroundSavingCount > 0 && captureState is CaptureProgressState.Idle) {
+                            Text(
+                                text = "Salvando em segundo plano...",
+                                color = AccentBlueLight,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Medium,
+                                modifier = Modifier
+                                    .align(Alignment.BottomCenter)
+                                    .padding(bottom = 56.dp)
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(OverlayPillDark)
+                                    .padding(horizontal = 12.dp, vertical = 5.dp)
+                            )
+                        }
 
                         val countdown = captureState as? CaptureProgressState.Countdown
                         if (countdown != null) {
@@ -712,16 +938,22 @@ fun CameraScreen() {
                         aspectRatio = aspectRatio,
                         flashMode = flashMode,
                         timerMode = timerMode,
+                        showGrid = showGrid,
                         hdrScapeEnabled = advancedConfig.hdrScapeEnabled,
-                        hasActiveEffect = selectedEffect != CinematicEffect.ORIGINAL,
+                        smartRawEnabled = advancedConfig.smartRawCaptureEnabled,
+                        quickCaptureEnabled = advancedConfig.quickCaptureEnabled,
+                        hqRenderingEnabled = advancedConfig.highQualityRenderingEnabled,
                         onSelectAspectRatio = {
                             aspectRatio = it
                             prefs.edit().putString(KEY_ASPECT_RATIO, it.name).apply()
                         },
                         onCycleFlash = ::cycleFlash,
                         onCycleTimer = ::cycleTimer,
+                        onToggleGrid = ::toggleGrid,
                         onToggleHdrScape = ::toggleHdrScape,
-                        onOpenEffectsPanel = { showEffectsPanel = !showEffectsPanel },
+                        onToggleSmartRaw = ::toggleSmartRaw,
+                        onToggleQuickCapture = ::toggleQuickCapture,
+                        onToggleHqRendering = ::toggleHqRendering,
                         onOpenSettings = { showSettings = true }
                     )
 
@@ -764,12 +996,16 @@ fun CameraScreen() {
                         aspectRatio = aspectRatio,
                         flashMode = flashMode,
                         hdrScapeEnabled = advancedConfig.hdrScapeEnabled,
+                        smartRawEnabled = advancedConfig.smartRawCaptureEnabled,
+                        quickCaptureEnabled = advancedConfig.quickCaptureEnabled,
                         onSelectAspectRatio = {
                             aspectRatio = it
                             prefs.edit().putString(KEY_ASPECT_RATIO, it.name).apply()
                         },
                         onCycleFlash = ::cycleFlash,
                         onToggleHdrScape = ::toggleHdrScape,
+                        onToggleSmartRaw = ::toggleSmartRaw,
+                        onToggleQuickCapture = ::toggleQuickCapture,
                         onOpenSettings = { showSettings = true }
                     )
 
@@ -802,9 +1038,11 @@ fun CameraScreen() {
 
                         QuickActionRow(
                             timerMode = timerMode,
-                            hasActiveEffect = selectedEffect != CinematicEffect.ORIGINAL,
+                            showGrid = showGrid,
+                            hqRenderingEnabled = advancedConfig.highQualityRenderingEnabled,
                             onCycleTimer = ::cycleTimer,
-                            onOpenEffectsPanel = { showEffectsPanel = !showEffectsPanel },
+                            onToggleGrid = ::toggleGrid,
+                            onToggleHqRendering = ::toggleHqRendering,
                             onFlipCamera = { useFrontCamera = !useFrontCamera }
                         )
 
@@ -829,19 +1067,6 @@ fun CameraScreen() {
                 }
             }
         }
-
-        CinematicEffectPanel(
-            visible = showEffectsPanel,
-            selectedEffect = selectedEffect,
-            onSelectEffect = { fx ->
-                selectedEffect = fx
-                prefs.edit().putString(KEY_CINEMATIC_EFFECT, fx.id).apply()
-            },
-            onDismiss = { showEffectsPanel = false },
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .navigationBarsPadding()
-        )
     }
 
     if (showSettings) {
@@ -938,10 +1163,6 @@ fun CameraScreen() {
                     }
                     Toast.makeText(context, "Configurações padrão restauradas", Toast.LENGTH_SHORT).show()
                 },
-                onModelStateChanged = {
-                    isSrModelInstalled = checkModelInstalled(NeuralModelSpec.REAL_ESRGAN_X4PLUS)
-                    isNafnetModelInstalled = checkModelInstalled(NeuralModelSpec.NAFNET_SIDD_WIDTH32)
-                },
                 onDismiss = { showSettings = false }
             )
         }
@@ -966,23 +1187,29 @@ private fun LandscapeLeftControlRail(
     aspectRatio: AspectRatioMode,
     flashMode: FlashMode,
     timerMode: TimerMode,
+    showGrid: Boolean,
     hdrScapeEnabled: Boolean,
-    hasActiveEffect: Boolean,
+    smartRawEnabled: Boolean,
+    quickCaptureEnabled: Boolean,
+    hqRenderingEnabled: Boolean,
     onSelectAspectRatio: (AspectRatioMode) -> Unit,
     onCycleFlash: () -> Unit,
     onCycleTimer: () -> Unit,
+    onToggleGrid: () -> Unit,
     onToggleHdrScape: () -> Unit,
-    onOpenEffectsPanel: () -> Unit,
+    onToggleSmartRaw: () -> Unit,
+    onToggleQuickCapture: () -> Unit,
+    onToggleHqRendering: () -> Unit,
     onOpenSettings: () -> Unit
 ) {
     var showRatioMenu by remember { mutableStateOf(false) }
 
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.SpaceEvenly,
+        verticalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterVertically),
         modifier = Modifier
             .fillMaxHeight()
-            .width(68.dp)
+            .width(64.dp)
             .verticalScroll(rememberScrollState())
             .padding(vertical = 8.dp)
     ) {
@@ -991,7 +1218,7 @@ private fun LandscapeLeftControlRail(
                 imageVector = Icons.Rounded.Settings,
                 contentDescription = "Configurações",
                 tint = TextPrimary,
-                modifier = Modifier.size(22.dp)
+                modifier = Modifier.size(21.dp)
             )
         }
 
@@ -1004,39 +1231,50 @@ private fun LandscapeLeftControlRail(
             Icon(
                 imageVector = flashIcon,
                 contentDescription = "Flash: ${flashMode.label}",
-                tint = if (flashMode == FlashMode.ON) AccentBlue else TextPrimary,
-                modifier = Modifier.size(21.dp)
+                tint = if (flashMode == FlashMode.ON) AccentBlueLight else TextPrimary,
+                modifier = Modifier.size(20.dp)
             )
         }
 
-        Box(
-            contentAlignment = Alignment.Center,
-            modifier = Modifier
-                .minimumInteractiveComponentSize()
-                .clip(RoundedCornerShape(12.dp))
-                .background(if (hdrScapeEnabled) CameraBlueDark else CameraSurfaceElevated.copy(alpha = 0.55f))
-                .border(
-                    width = 1.dp,
-                    color = if (hdrScapeEnabled) AccentBlue.copy(alpha = 0.65f) else Color.White.copy(alpha = 0.08f),
-                    shape = RoundedCornerShape(12.dp)
-                )
-                .clickable { onToggleHdrScape() }
-                .padding(horizontal = 8.dp, vertical = 7.dp)
-        ) {
-            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                Icon(
-                    imageVector = Icons.Rounded.HdrStrong,
-                    contentDescription = "Alternar HDR Scape",
-                    tint = if (hdrScapeEnabled) AccentBlueLight else TextSecondary,
-                    modifier = Modifier.size(16.dp)
-                )
-                Text(
-                    text = "HDR",
-                    color = if (hdrScapeEnabled) AccentBlueLight else TextPrimary,
-                    fontSize = 9.sp,
-                    fontWeight = FontWeight.Bold
-                )
-            }
+        RailTextToggle(
+            label = "HDR",
+            icon = Icons.Rounded.HdrStrong,
+            active = hdrScapeEnabled,
+            contentDescription = "Alternar HDR Scape",
+            onClick = onToggleHdrScape
+        )
+
+        RailTextToggle(
+            label = "RAW",
+            icon = Icons.Rounded.RawOn,
+            active = smartRawEnabled,
+            contentDescription = "Alternar Captura Inteligente RAW",
+            onClick = onToggleSmartRaw
+        )
+
+        RailTextToggle(
+            label = "Ráp.",
+            icon = Icons.Rounded.Bolt,
+            active = quickCaptureEnabled,
+            contentDescription = "Alternar Captura Rápida",
+            onClick = onToggleQuickCapture
+        )
+
+        RailTextToggle(
+            label = "HQ",
+            icon = null,
+            active = hqRenderingEnabled,
+            contentDescription = "Alternar Renderização HQ",
+            onClick = onToggleHqRendering
+        )
+
+        IconButton(onClick = onToggleGrid) {
+            Icon(
+                imageVector = Icons.Rounded.GridOn,
+                contentDescription = if (showGrid) "Ocultar grade" else "Exibir grade",
+                tint = if (showGrid) AccentBlueLight else TextSecondary,
+                modifier = Modifier.size(19.dp)
+            )
         }
 
         Box {
@@ -1045,9 +1283,8 @@ private fun LandscapeLeftControlRail(
                 modifier = Modifier
                     .minimumInteractiveComponentSize()
                     .clip(RoundedCornerShape(12.dp))
-                    .background(CameraSurfaceElevated.copy(alpha = 0.7f))
                     .clickable { showRatioMenu = true }
-                    .padding(horizontal = 8.dp, vertical = 7.dp)
+                    .padding(horizontal = 8.dp, vertical = 6.dp)
             ) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     Icon(
@@ -1060,7 +1297,7 @@ private fun LandscapeLeftControlRail(
                         text = aspectRatio.label,
                         color = TextPrimary,
                         fontSize = 10.sp,
-                        fontWeight = FontWeight.SemiBold
+                        fontWeight = FontWeight.Medium
                     )
                 }
             }
@@ -1092,26 +1329,53 @@ private fun LandscapeLeftControlRail(
                 Icon(
                     imageVector = Icons.Rounded.Timer,
                     contentDescription = "Temporizador",
-                    tint = if (timerMode != TimerMode.OFF) AccentBlue else TextPrimary,
-                    modifier = Modifier.size(20.dp)
+                    tint = if (timerMode != TimerMode.OFF) AccentBlueLight else TextPrimary,
+                    modifier = Modifier.size(19.dp)
                 )
                 if (timerMode != TimerMode.OFF) {
                     Text(
                         text = timerMode.label,
-                        color = AccentBlue,
+                        color = AccentBlueLight,
                         fontSize = 9.sp,
                         fontWeight = FontWeight.Bold
                     )
                 }
             }
         }
+    }
+}
 
-        IconButton(onClick = onOpenEffectsPanel) {
-            Icon(
-                imageVector = Icons.Rounded.Palette,
-                contentDescription = "Efeitos fotográficos",
-                tint = if (hasActiveEffect) AccentBlueLight else TextPrimary,
-                modifier = Modifier.size(21.dp)
+@Composable
+private fun RailTextToggle(
+    label: String,
+    icon: androidx.compose.ui.graphics.vector.ImageVector?,
+    active: Boolean,
+    contentDescription: String,
+    onClick: () -> Unit
+) {
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = Modifier
+            .minimumInteractiveComponentSize()
+            .clip(RoundedCornerShape(12.dp))
+            .background(if (active) CameraBlueDark.copy(alpha = 0.8f) else Color.Transparent)
+            .clickable { onClick() }
+            .padding(horizontal = 8.dp, vertical = 6.dp)
+    ) {
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            if (icon != null) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = contentDescription,
+                    tint = if (active) AccentBlueLight else TextSecondary,
+                    modifier = Modifier.size(16.dp)
+                )
+            }
+            Text(
+                text = label,
+                color = if (active) AccentBlueLight else TextPrimary.copy(alpha = 0.8f),
+                fontSize = if (icon == null) 12.sp else 9.sp,
+                fontWeight = if (active) FontWeight.Bold else FontWeight.Medium
             )
         }
     }

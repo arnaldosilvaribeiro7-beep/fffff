@@ -29,6 +29,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.border
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.Camera
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CropPortrait
@@ -37,10 +38,11 @@ import androidx.compose.material.icons.rounded.FlashAuto
 import androidx.compose.material.icons.rounded.FlashOff
 import androidx.compose.material.icons.rounded.FlashOn
 import androidx.compose.material.icons.rounded.FlipCameraAndroid
+import androidx.compose.material.icons.rounded.GridOn
 import androidx.compose.material.icons.rounded.HdrStrong
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
-import androidx.compose.material.icons.rounded.Palette
+import androidx.compose.material.icons.rounded.RawOn
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Timer
@@ -120,9 +122,13 @@ fun CameraTopBar(
     aspectRatio: AspectRatioMode,
     flashMode: FlashMode,
     hdrScapeEnabled: Boolean = false,
+    smartRawEnabled: Boolean = false,
+    quickCaptureEnabled: Boolean = false,
     onSelectAspectRatio: (AspectRatioMode) -> Unit,
     onCycleFlash: () -> Unit,
     onToggleHdrScape: () -> Unit = {},
+    onToggleSmartRaw: () -> Unit = {},
+    onToggleQuickCapture: () -> Unit = {},
     onOpenSettings: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -133,21 +139,21 @@ fun CameraTopBar(
         horizontalArrangement = Arrangement.SpaceBetween,
         modifier = modifier
             .fillMaxWidth()
-            .padding(horizontal = 10.dp, vertical = 4.dp)
+            .padding(horizontal = 8.dp, vertical = 2.dp)
     ) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
+            horizontalArrangement = Arrangement.spacedBy(2.dp)
         ) {
             Box {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier
                         .minimumInteractiveComponentSize()
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(CameraSurfaceElevated.copy(alpha = 0.72f))
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(Color.Transparent)
                         .clickable { showRatioMenu = true }
-                        .padding(horizontal = 10.dp, vertical = 8.dp)
+                        .padding(horizontal = 8.dp, vertical = 8.dp)
                         .testTag("aspect_ratio_button")
                 ) {
                     Icon(
@@ -156,18 +162,18 @@ fun CameraTopBar(
                         tint = TextPrimary,
                         modifier = Modifier.size(16.dp)
                     )
-                    Spacer(modifier = Modifier.width(5.dp))
+                    Spacer(modifier = Modifier.width(4.dp))
                     Text(
                         text = aspectRatio.label,
                         color = TextPrimary,
                         fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold
+                        fontWeight = FontWeight.Medium
                     )
                     Icon(
                         imageVector = Icons.Rounded.KeyboardArrowDown,
                         contentDescription = null,
                         tint = TextSecondary,
-                        modifier = Modifier.size(15.dp)
+                        modifier = Modifier.size(14.dp)
                     )
                 }
 
@@ -181,8 +187,8 @@ fun CameraTopBar(
                             text = {
                                 Text(
                                     text = mode.label,
-                                    color = if (mode == aspectRatio) AccentBlue else TextPrimary,
-                                    fontWeight = if (mode == aspectRatio) FontWeight.Bold else FontWeight.Normal
+                                    color = if (mode == aspectRatio) AccentBlueLight else TextPrimary,
+                                    fontWeight = if (mode == aspectRatio) FontWeight.SemiBold else FontWeight.Normal
                                 )
                             },
                             onClick = {
@@ -194,44 +200,37 @@ fun CameraTopBar(
                 }
             }
 
-            // Pill rápido para alternar HDR Scape (Snapseed)
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier
-                    .minimumInteractiveComponentSize()
-                    .clip(RoundedCornerShape(14.dp))
-                    .background(
-                        if (hdrScapeEnabled) CameraBlueDark
-                        else CameraSurfaceElevated.copy(alpha = 0.55f)
-                    )
-                    .border(
-                        width = 1.dp,
-                        color = if (hdrScapeEnabled) AccentBlue.copy(alpha = 0.65f) else Color.White.copy(alpha = 0.08f),
-                        shape = RoundedCornerShape(14.dp)
-                    )
-                    .clickable { onToggleHdrScape() }
-                    .padding(horizontal = 10.dp, vertical = 8.dp)
-                    .testTag("hdr_scape_toggle")
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.HdrStrong,
-                    contentDescription = if (hdrScapeEnabled) "Desativar HDR Scape" else "Ativar HDR Scape",
-                    tint = if (hdrScapeEnabled) AccentBlueLight else TextSecondary,
-                    modifier = Modifier.size(15.dp)
-                )
-                Spacer(modifier = Modifier.width(4.dp))
-                Text(
-                    text = "HDR",
-                    color = if (hdrScapeEnabled) AccentBlueLight else TextPrimary,
-                    fontSize = 11.sp,
-                    fontWeight = if (hdrScapeEnabled) FontWeight.Bold else FontWeight.Medium
-                )
-            }
+            TopBarToggleChip(
+                label = "HDR",
+                icon = Icons.Rounded.HdrStrong,
+                active = hdrScapeEnabled,
+                contentDesc = "Alternar HDR Scape",
+                tag = "hdr_scape_toggle",
+                onClick = onToggleHdrScape
+            )
+
+            TopBarToggleChip(
+                label = "RAW",
+                icon = Icons.Rounded.RawOn,
+                active = smartRawEnabled,
+                contentDesc = "Alternar Captura Inteligente RAW",
+                tag = "smart_raw_toggle",
+                onClick = onToggleSmartRaw
+            )
+
+            TopBarToggleChip(
+                label = "Ráp.",
+                icon = Icons.Rounded.Bolt,
+                active = quickCaptureEnabled,
+                contentDesc = "Alternar Captura Rápida",
+                tag = "quick_capture_toggle",
+                onClick = onToggleQuickCapture
+            )
         }
 
         Row(
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(2.dp)
+            horizontalArrangement = Arrangement.spacedBy(0.dp)
         ) {
             IconButton(
                 onClick = onCycleFlash,
@@ -245,8 +244,8 @@ fun CameraTopBar(
                 Icon(
                     imageVector = flashIcon,
                     contentDescription = "Flash: ${flashMode.label}",
-                    tint = if (flashMode == FlashMode.ON) AccentBlue else TextPrimary,
-                    modifier = Modifier.size(21.dp)
+                    tint = if (flashMode == FlashMode.ON) AccentBlueLight else TextPrimary,
+                    modifier = Modifier.size(20.dp)
                 )
             }
 
@@ -258,10 +257,46 @@ fun CameraTopBar(
                     imageVector = Icons.Rounded.Settings,
                     contentDescription = "Configurações",
                     tint = TextPrimary,
-                    modifier = Modifier.size(22.dp)
+                    modifier = Modifier.size(21.dp)
                 )
             }
         }
+    }
+}
+
+@Composable
+private fun TopBarToggleChip(
+    label: String,
+    icon: ImageVector,
+    active: Boolean,
+    contentDesc: String,
+    tag: String,
+    onClick: () -> Unit
+) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier
+            .minimumInteractiveComponentSize()
+            .clip(RoundedCornerShape(12.dp))
+            .background(if (active) CameraSurfaceElevated.copy(alpha = 0.85f) else Color.Transparent)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 8.dp, vertical = 7.dp)
+            .testTag(tag)
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = contentDesc,
+            tint = if (active) AccentBlueLight else TextSecondary,
+            modifier = Modifier.size(16.dp)
+        )
+        Spacer(modifier = Modifier.width(3.dp))
+        Text(
+            text = label,
+            color = if (active) TextPrimary else TextSecondary,
+            fontSize = 11.sp,
+            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+            maxLines = 1
+        )
     }
 }
 
@@ -352,62 +387,74 @@ fun CameraModeSelectorRow(
 @Composable
 fun QuickActionRow(
     timerMode: TimerMode,
-    hasActiveEffect: Boolean,
+    showGrid: Boolean,
+    hqRenderingEnabled: Boolean,
     onCycleTimer: () -> Unit,
-    onOpenEffectsPanel: () -> Unit,
+    onToggleGrid: () -> Unit,
+    onToggleHqRendering: () -> Unit,
     onFlipCamera: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     Row(
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
         modifier = modifier
     ) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier
                 .minimumInteractiveComponentSize()
-                .clip(RoundedCornerShape(24.dp))
-                .background(if (timerMode != TimerMode.OFF) CameraBlueDark.copy(alpha = 0.75f) else Color.Transparent)
+                .clip(RoundedCornerShape(14.dp))
+                .background(if (timerMode != TimerMode.OFF) CameraSurfaceElevated.copy(alpha = 0.85f) else Color.Transparent)
                 .clickable { onCycleTimer() }
-                .padding(horizontal = 12.dp, vertical = 8.dp)
+                .padding(horizontal = 10.dp, vertical = 7.dp)
                 .testTag("timer_button")
         ) {
             Icon(
                 imageVector = Icons.Rounded.Timer,
                 contentDescription = "Temporizador",
-                tint = if (timerMode != TimerMode.OFF) AccentBlue else TextPrimary,
-                modifier = Modifier.size(20.dp)
+                tint = if (timerMode != TimerMode.OFF) AccentBlueLight else TextSecondary,
+                modifier = Modifier.size(19.dp)
             )
             if (timerMode != TimerMode.OFF) {
                 Spacer(modifier = Modifier.width(4.dp))
                 Text(
                     text = timerMode.label,
-                    color = AccentBlue,
-                    fontSize = 12.sp,
+                    color = TextPrimary,
+                    fontSize = 11.sp,
                     fontWeight = FontWeight.SemiBold
                 )
             }
         }
 
-        IconButton(
-            onClick = onOpenEffectsPanel,
-            modifier = Modifier.testTag("effects_button")
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier
+                .minimumInteractiveComponentSize()
+                .clip(RoundedCornerShape(14.dp))
+                .background(if (hqRenderingEnabled) CameraSurfaceElevated.copy(alpha = 0.85f) else Color.Transparent)
+                .clickable { onToggleHqRendering() }
+                .padding(horizontal = 10.dp, vertical = 7.dp)
+                .testTag("hq_rendering_toggle")
         ) {
-            Box(
-                contentAlignment = Alignment.Center,
-                modifier = Modifier
-                    .size(36.dp)
-                    .clip(CircleShape)
-                    .background(if (hasActiveEffect) CameraBlueDark.copy(alpha = 0.8f) else Color.Transparent)
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.Palette,
-                    contentDescription = "Efeitos fotográficos",
-                    tint = if (hasActiveEffect) AccentBlueLight else TextPrimary,
-                    modifier = Modifier.size(21.dp)
-                )
-            }
+            Text(
+                text = "HQ",
+                color = if (hqRenderingEnabled) TextPrimary else TextSecondary,
+                fontSize = 12.sp,
+                fontWeight = if (hqRenderingEnabled) FontWeight.Bold else FontWeight.Medium
+            )
+        }
+
+        IconButton(
+            onClick = onToggleGrid,
+            modifier = Modifier.testTag("grid_quick_toggle")
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.GridOn,
+                contentDescription = if (showGrid) "Ocultar grade" else "Mostrar grade",
+                tint = if (showGrid) AccentBlueLight else TextSecondary,
+                modifier = Modifier.size(19.dp)
+            )
         }
 
         IconButton(
@@ -418,7 +465,7 @@ fun QuickActionRow(
                 imageVector = Icons.Rounded.FlipCameraAndroid,
                 contentDescription = "Trocar câmera frontal/traseira",
                 tint = TextPrimary,
-                modifier = Modifier.size(21.dp)
+                modifier = Modifier.size(20.dp)
             )
         }
     }

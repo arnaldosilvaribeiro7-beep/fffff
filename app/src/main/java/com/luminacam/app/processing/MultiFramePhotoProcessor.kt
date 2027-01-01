@@ -13,6 +13,7 @@ import android.os.Environment
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import androidx.exifinterface.media.ExifInterface
+import com.luminacam.app.camera.SmartRawExifMeta
 import com.luminacam.app.model.AspectRatioMode
 import com.luminacam.app.model.CameraMode
 import com.luminacam.app.model.CameraThemeFilter
@@ -167,9 +168,17 @@ object MultiFramePhotoProcessor {
                     keepOriginalResolution = advancedConfig!!.aiCleanupKeepOriginalResolution,
                     applyHdrScape = advancedConfig.hdrScapeEnabled,
                     hdrScapeParams = advancedConfig.toHdrScapeParams(),
-                    autoDownloadAuthorized = autoDownloadAuthorized,
+                    autoDownloadAuthorized = false,
                     onProgress = onProgress
-                )
+                ).also { res ->
+                    if (advancedConfig.highQualityRenderingEnabled) {
+                        onProgress("Renderizando em alta qualidade...")
+                        HighQualityPhotoRenderer.renderInPlace(
+                            bitmap = res.bitmap,
+                            alreadyMultiFrameFused = false
+                        )
+                    }
+                }
             } else null
 
             val advResult = if (!cleanupActive && advActive) {
@@ -253,6 +262,55 @@ object MultiFramePhotoProcessor {
             for (file in frameFiles) {
                 runCatching { file.delete() }
             }
+        }
+    }
+
+    /**
+     * Integra a imagem única já fundida pelo Smart RAW multi-quadro ao pipeline existente
+     * (proporção → super-resolução Lanczos-4 opcional → Renderização HQ / HDR Scape → Lib Patcher → EXIF).
+     * Evita denoise duplo passando skipRedundantDenoise = true.
+     */
+    suspend fun processFusedRawAndSave(
+        context: Context,
+        fusedRawBitmap: Bitmap,
+        rawExifMeta: SmartRawExifMeta,
+        cameraMode: CameraMode,
+        aspectRatioMode: AspectRatioMode,
+        libPatcher: LibPatcherConfig,
+        isFrontCamera: Boolean,
+        zoomRatio: Float,
+        advancedConfig: AdvancedCompPhotoConfig,
+        onProgress: (String) -> Unit = {}
+    ): Uri? = withContext(Dispatchers.Default) {
+        val cropped = cropToAspectRatio(fusedRawBitmap, aspectRatioMode.ratio, recycleSource = true)
+        try {
+            val advResult = AdvancedCompPhotoEngine.process(
+                context = context,
+                frames = listOf(cropped),
+                config = advancedConfig,
+                zoomRatio = zoomRatio,
+                onProgress = onProgress,
+                autoDownloadAuthorized = false,
+                skipRedundantDenoise = true
+            )
+            val working = advResult.bitmap
+            if (working !== cropped && !cropped.isRecycled) cropped.recycle()
+
+            if (libPatcher.enabled) {
+                applyLibPatcherPipeline(working, libPatcher, isFrontCamera)
+            }
+
+            onProgress("Salvando fotografia final...")
+            val uri = saveToGalleryWithRawMeta(
+                context = context,
+                bitmap = working,
+                prefix = if (cameraMode == CameraMode.PORTRAIT) "LuminaCam_RAW_Retrato" else "LuminaCam_RAW",
+                rawMeta = rawExifMeta
+            )
+            if (!working.isRecycled) working.recycle()
+            uri
+        } finally {
+            if (!cropped.isRecycled) cropped.recycle()
         }
     }
 
@@ -1613,6 +1671,89 @@ object MultiFramePhotoProcessor {
             }
             context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
                 ?: Uri.fromFile(outFile)
+        }
+    }
+
+    private fun saveToGalleryWithRawMeta(
+        context: Context,
+        bitmap: Bitmap,
+        prefix: String,
+        rawMeta: SmartRawExifMeta
+    ): Uri? {
+        val filename = "${prefix}_${System.currentTimeMillis()}.jpg"
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val values = ContentValues().apply {
+                put(MediaStore.Images.Media.DISPLAY_NAME, filename)
+                put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+                put(
+                    MediaStore.Images.Media.RELATIVE_PATH,
+                    "${Environment.DIRECTORY_PICTURES}/LuminaCam"
+                )
+                put(MediaStore.Images.Media.IS_PENDING, 1)
+            }
+            val resolver = context.contentResolver
+            val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+                ?: return null
+            resolver.openOutputStream(uri)?.use { out ->
+                bitmap.compress(Bitmap.CompressFormat.JPEG, 98, out)
+            }
+            runCatching {
+                resolver.openFileDescriptor(uri, "rw")?.use { pfd ->
+                    val exif = ExifInterface(pfd.fileDescriptor)
+                    writeRawMetaToExif(exif, rawMeta, bitmap.width, bitmap.height)
+                    exif.saveAttributes()
+                }
+            }
+            values.clear()
+            values.put(MediaStore.Images.Media.IS_PENDING, 0)
+            resolver.update(uri, values, null, null)
+            uri
+        } else {
+            @Suppress("DEPRECATION")
+            val dir = File(
+                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES),
+                "LuminaCam"
+            )
+            if (!dir.exists()) dir.mkdirs()
+            val outFile = File(dir, filename)
+            FileOutputStream(outFile).use { out ->
+                bitmap.compress(Bitmap.CompressFormat.JPEG, 98, out)
+            }
+            runCatching {
+                val exif = ExifInterface(outFile.absolutePath)
+                writeRawMetaToExif(exif, rawMeta, bitmap.width, bitmap.height)
+                exif.saveAttributes()
+            }
+            val values = ContentValues().apply {
+                put(MediaStore.Images.Media.DATA, outFile.absolutePath)
+                put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+            }
+            context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+                ?: Uri.fromFile(outFile)
+        }
+    }
+
+    private fun writeRawMetaToExif(exif: ExifInterface, meta: SmartRawExifMeta, outW: Int, outH: Int) {
+        exif.setAttribute(ExifInterface.TAG_MAKE, meta.make)
+        exif.setAttribute(ExifInterface.TAG_MODEL, meta.model)
+        exif.setAttribute(ExifInterface.TAG_SOFTWARE, "LuminaCam SmartRAW")
+        exif.setAttribute(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL.toString())
+        exif.setAttribute(ExifInterface.TAG_IMAGE_WIDTH, outW.toString())
+        exif.setAttribute(ExifInterface.TAG_IMAGE_LENGTH, outH.toString())
+        exif.setAttribute(ExifInterface.TAG_PIXEL_X_DIMENSION, outW.toString())
+        exif.setAttribute(ExifInterface.TAG_PIXEL_Y_DIMENSION, outH.toString())
+        meta.iso?.let {
+            exif.setAttribute(ExifInterface.TAG_PHOTOGRAPHIC_SENSITIVITY, it.toString())
+        }
+        meta.exposureTimeNs?.let { ns ->
+            exif.setAttribute(ExifInterface.TAG_EXPOSURE_TIME, (ns / 1_000_000_000.0).toString())
+        }
+        meta.aperture?.let { f ->
+            exif.setAttribute(ExifInterface.TAG_F_NUMBER, f.toString())
+        }
+        meta.focalLengthMm?.let { fl ->
+            val num = (fl * 1000).roundToInt()
+            exif.setAttribute(ExifInterface.TAG_FOCAL_LENGTH, "$num/1000")
         }
     }
 

@@ -3,9 +3,6 @@ package com.luminacam.app.processing
 import android.content.Context
 import android.graphics.Bitmap
 import com.luminacam.app.ai.DetectedSceneCategory
-import com.luminacam.app.ai.ModelInstallState
-import com.luminacam.app.ai.NeuralModelManager
-import com.luminacam.app.ai.NeuralModelSpec
 import com.luminacam.app.ai.OnDeviceAiEngine
 import kotlinx.coroutines.ensureActive
 import org.opencv.android.Utils
@@ -33,9 +30,8 @@ data class AdvancedProcessResult(
  * - Prioriza QUALIDADE FOTOGRÁFICA e RESOLUÇÃO FINAL (até 4608 px).
  * - Fusão multi-quadro MTB + ECC Euclidean com anti-ghosting contínuo.
  * - HDR Scape real inspirado no Snapseed (CIE Lab multi-escala).
- * - Super-resolução neural exclusiva via Real-ESRGAN-x4plus (ONNX Runtime) quando instalado,
- *   com fallback honesto Lanczos-4.
- * - Otimização óptica de cena e desfoque de retrato óptico suave (sem MobileNetV4 / MediaPipe).
+ * - Super-resolução óptica rápida via Lanczos-4 (sem inferência ONNX lenta em CPU).
+ * - Otimização óptica de cena e desfoque de retrato óptico suave.
  */
 object AdvancedCompPhotoEngine {
 
@@ -47,7 +43,8 @@ object AdvancedCompPhotoEngine {
         config: AdvancedCompPhotoConfig,
         zoomRatio: Float = 1.0f,
         onProgress: (String) -> Unit = {},
-        autoDownloadAuthorized: Boolean = false
+        autoDownloadAuthorized: Boolean = false,
+        skipRedundantDenoise: Boolean = false
     ): AdvancedProcessResult {
         val ref = frames[0]
         val nativeW = ref.width
@@ -139,20 +136,31 @@ object AdvancedCompPhotoEngine {
 
         coroutineContext.ensureActive()
 
-        // 7. Redução de ruído preservando texturas (stronger chroma, gentle luma)
-        if (config.aiDenoisingEnabled || detectedCategory == DetectedSceneCategory.NIGHT || detectedCategory == DetectedSceneCategory.INDOOR) {
+        // 7. Redução de ruído preservando texturas (evita denoise duplo após Smart RAW ou com Renderização HQ)
+        val alreadyFused = skipRedundantDenoise || orderedFrames.size >= 2
+        if (!skipRedundantDenoise && !config.highQualityRenderingEnabled &&
+            (config.aiDenoisingEnabled || detectedCategory == DetectedSceneCategory.NIGHT || detectedCategory == DetectedSceneCategory.INDOOR)
+        ) {
             onProgress("Reduzindo ruído preservando detalhes...")
             val lowBoost = if (isDarkScene) 0.58f else 0.34f
-            val applied = if (hasCv && isDarkScene && maxOf(working.width, working.height) <= 2800) {
-                applyFastNlMeansDenoising(working, lowBoost)
-            } else {
-                OpenCvComputationalEngine.denoiseYCrCb(
-                    bitmap = working,
-                    lumaStrength = (lowBoost * 0.50f).coerceIn(0f, 0.72f),
-                    chromaStrength = (lowBoost * 0.85f).coerceIn(0f, 0.90f)
-                )
-            }
+            val applied = OpenCvComputationalEngine.denoiseYCrCb(
+                bitmap = working,
+                lumaStrength = (lowBoost * 0.48f).coerceIn(0f, 0.65f),
+                chromaStrength = (lowBoost * 0.88f).coerceIn(0f, 0.90f)
+            )
             if (applied) tags.add("Denoise")
+        }
+
+        coroutineContext.ensureActive()
+
+        // 7b. Renderização Fotográfica de Alta Qualidade (CIE Lab float32 natural, ideal para Snapseed)
+        if (config.highQualityRenderingEnabled) {
+            onProgress("Renderizando em alta qualidade...")
+            val hqOk = HighQualityPhotoRenderer.renderInPlace(
+                bitmap = working,
+                alreadyMultiFrameFused = alreadyFused
+            )
+            if (hqOk) tags.add("Render-HQ")
         }
 
         coroutineContext.ensureActive()
@@ -166,47 +174,9 @@ object AdvancedCompPhotoEngine {
 
         coroutineContext.ensureActive()
 
-        // 9. Super-resolução neural exclusiva: Real-ESRGAN-x4plus (ONNX)
+        // 9. Super-resolução rápida via Lanczos-4 (sem bloqueio de ONNX em CPU)
         if (config.aiSuperResEnabled && (zoomRatio >= 1.5f || config.extraResolutionMultiplier > 1.05f)) {
-            onProgress("Super-resolução: verificando modelo Real-ESRGAN...")
-            val srStatus = NeuralModelManager.ensureModelAvailable(
-                context = context,
-                spec = NeuralModelSpec.REAL_ESRGAN_X4PLUS,
-                onProgress = { progress ->
-                    val pct = if (progress.fraction >= 0f) " ${(progress.fraction * 100).toInt()}%" else ""
-                    onProgress("Baixando Real-ESRGAN:$pct")
-                },
-                autoAuthorized = autoDownloadAuthorized,
-                requireWifi = false
-            )
-            val neuralSr = if (srStatus.installState == ModelInstallState.INSTALLED_READY) {
-                onProgress("Super-resolução neural (Real-ESRGAN)...")
-                NeuralModelManager.runRealEsrganX4PlusTiled(
-                    context = context,
-                    source = working,
-                    onProgress = { progress ->
-                        onProgress("Real-ESRGAN: ${(progress * 100f).toInt()}%")
-                    }
-                )
-            } else {
-                null
-            }
-
-            if (neuralSr != null) {
-                onProgress("Refinando detalhes da super-resolução...")
-                // Nunca entrega resolução inferior à imagem original
-                val output = if (neuralSr.width < working.width || neuralSr.height < working.height) {
-                    Bitmap.createScaledBitmap(neuralSr, working.width, working.height, true).also {
-                        if (!neuralSr.isRecycled) neuralSr.recycle()
-                    }
-                } else {
-                    neuralSr
-                }
-                if (!working.isRecycled) working.recycle()
-                working = output
-                usedNeural = true
-                tags.add("Real-ESRGAN(ONNX)")
-            } else if (maxOf(working.width, working.height) < MAX_SAFE_DIM) {
+            if (maxOf(working.width, working.height) < MAX_SAFE_DIM) {
                 onProgress("Ampliando em alta precisão (Lanczos-4)...")
                 val requestedMult = maxOf(
                     config.extraResolutionMultiplier.coerceIn(1.0f, 2.2f),
@@ -240,8 +210,8 @@ object AdvancedCompPhotoEngine {
 
         coroutineContext.ensureActive()
 
-        // 11. Nitidez adaptativa anti-halo
-        if (config.adaptiveSharpeningEnabled || detectedCategory.sharpnessDelta > 0.05f) {
+        // 11. Nitidez adaptativa anti-halo (pulada quando Renderização HQ já aplicou nitidez conservadora)
+        if (!config.highQualityRenderingEnabled && (config.adaptiveSharpeningEnabled || detectedCategory.sharpnessDelta > 0.05f)) {
             val sharpAmount = if (config.adaptiveSharpeningEnabled) 0.42f else 0.25f
             applyAdaptiveSharpening(working, sharpAmount)
             tags.add("Nitidez")

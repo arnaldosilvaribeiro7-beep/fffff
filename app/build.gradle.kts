@@ -63,10 +63,6 @@ android {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
         }
     }
-
-    androidResources {
-        noCompress += listOf("onnx")
-    }
 }
 
 dependencies {
@@ -93,11 +89,6 @@ dependencies {
 
     // Assistente de Composição opcional
     implementation("com.google.mlkit:object-detection:17.0.1")
-
-    // Runtime exclusivo do modelo de Super-Resolução (Real-ESRGAN-x4plus ONNX)
-    // LiteRT removido: MobileNetV4 e MediaPipe Selfie Multiclass foram descontinuados.
-    // implementation("com.google.ai.edge.litert:litert:1.4.2")
-    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.20.0")
 
     // OpenCV Android SDK (prebuilt AAR on Maven Central - no NDK build required)
     implementation("org.opencv:opencv:4.9.0")

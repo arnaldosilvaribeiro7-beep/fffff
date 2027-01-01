@@ -22,7 +22,10 @@ object RootCameraTuner {
         runExec("id")?.contains("uid=0") == true
     }
 
-    suspend fun applyRootCameraTuning(freezeActive: Boolean): RootCameraStatus = withContext(Dispatchers.IO) {
+    suspend fun applyRootCameraTuning(
+        freezeActive: Boolean,
+        rawCapturePreferred: Boolean = false
+    ): RootCameraStatus = withContext(Dispatchers.IO) {
         val hasRoot = checkRootAccess()
         if (!hasRoot) {
             return@withContext RootCameraStatus(
@@ -33,11 +36,12 @@ object RootCameraTuner {
             )
         }
 
-        val mfnrVal = if (freezeActive) "0" else "1"
+        val mfnrVal = if (freezeActive || rawCapturePreferred) "0" else "1"
         val cmds = listOf(
             "setprop persist.camera.HAL3.enabled 1",
             "setprop persist.vendor.camera.HAL3.enabled 1",
             "setprop persist.vendor.camera.expose.aux 1",
+            "setprop persist.vendor.camera.raw.format 32",
             "setprop persist.vendor.camera.mfnr.enable $mfnrVal",
             "setprop vendor.camera.mfnr.enable $mfnrVal"
         ).joinToString(" ; ")
@@ -48,11 +52,11 @@ object RootCameraTuner {
         RootCameraStatus(
             isRootAvailable = true,
             hal3Enabled = halProp == "1" || halProp.isEmpty(),
-            mfnrDisabledForFreeze = freezeActive,
-            statusMessage = if (freezeActive) {
-                "Root ativo • HAL3 + MFNR desligado para congelamento"
-            } else {
-                "Root ativo • HAL3 e lentes auxiliares liberadas"
+            mfnrDisabledForFreeze = freezeActive || rawCapturePreferred,
+            statusMessage = when {
+                rawCapturePreferred -> "Root ativo • HAL3 + RAW priorizado (MFNR temporal off)"
+                freezeActive -> "Root ativo • HAL3 + MFNR desligado para congelamento"
+                else -> "Root ativo • HAL3, RAW e lentes auxiliares liberados"
             }
         )
     }

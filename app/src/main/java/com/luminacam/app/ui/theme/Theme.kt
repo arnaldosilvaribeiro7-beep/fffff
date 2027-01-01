@@ -8,27 +8,27 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 
-// Nova paleta: Azul-claro, Azul-escuro, Preto e tons frios de alto contraste
+// Paleta discreta inspirada em apps open-source (grafite neutro + aço suave)
 val CameraBlack = Color(0xFF000000)
-val CameraBgDeep = Color(0xFF060A10)
-val CameraSurface = Color(0xFF0D1522)
-val CameraSurfaceElevated = Color(0xFF142235)
-val CameraSurfaceHighest = Color(0xFF1B2E47)
-val CameraBlueDark = Color(0xFF0F2B4C)
-val AccentBlue = Color(0xFF64B5F6)
-val AccentBlueLight = Color(0xFF90CAF9)
-val AccentYellow = Color(0xFFE8D44D) // Reservado pontualmente para o assistente de composição no visor
-val OverlayPillDark = Color(0xCC0A1320)
-val TextPrimary = Color(0xFFF0F6FC)
-val TextSecondary = Color(0xFF96ADC4)
+val CameraBgDeep = Color(0xFF0B0D0F)
+val CameraSurface = Color(0xFF14171A)
+val CameraSurfaceElevated = Color(0xFF1E2226)
+val CameraSurfaceHighest = Color(0xFF282D33)
+val CameraBlueDark = Color(0xFF232B31)
+val AccentBlue = Color(0xFF94A8B8)
+val AccentBlueLight = Color(0xFFB7C6D1)
+val AccentYellow = Color(0xFFD9C76A)
+val OverlayPillDark = Color(0xB3121518)
+val TextPrimary = Color(0xFFECEFF2)
+val TextSecondary = Color(0xFF9AA3AB)
 
 private val LuminaDarkColorScheme = darkColorScheme(
     primary = AccentBlue,
-    onPrimary = Color(0xFF061321),
+    onPrimary = Color(0xFF101418),
     primaryContainer = CameraBlueDark,
     onPrimaryContainer = AccentBlueLight,
     secondary = AccentBlueLight,
-    onSecondary = Color(0xFF061321),
+    onSecondary = Color(0xFF101418),
     background = CameraBlack,
     onBackground = TextPrimary,
     surface = CameraSurface,
@@ -37,13 +37,12 @@ private val LuminaDarkColorScheme = darkColorScheme(
     onSurfaceVariant = TextSecondary
 )
 
-// Formas Material 3 Expressive: cantos suaves e variação sutil de geometria
 private val LuminaShapes = Shapes(
     extraSmall = RoundedCornerShape(10.dp),
     small = RoundedCornerShape(14.dp),
-    medium = RoundedCornerShape(20.dp),
-    large = RoundedCornerShape(26.dp),
-    extraLarge = RoundedCornerShape(32.dp)
+    medium = RoundedCornerShape(18.dp),
+    large = RoundedCornerShape(24.dp),
+    extraLarge = RoundedCornerShape(30.dp)
 )
 
 @Composable

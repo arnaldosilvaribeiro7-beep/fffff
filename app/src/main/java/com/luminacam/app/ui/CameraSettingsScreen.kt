@@ -6,7 +6,6 @@ import android.net.Uri
 import android.widget.Toast
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -33,8 +32,8 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.AutoFixHigh
 import androidx.compose.material.icons.rounded.BlurOn
+import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.CenterFocusStrong
-import androidx.compose.material.icons.rounded.ColorLens
 import androidx.compose.material.icons.rounded.Crop
 import androidx.compose.material.icons.rounded.Deblur
 import androidx.compose.material.icons.rounded.DeveloperBoard
@@ -49,21 +48,20 @@ import androidx.compose.material.icons.rounded.Layers
 import androidx.compose.material.icons.rounded.LensBlur
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.NightsStay
-import androidx.compose.material.icons.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.PhotoSizeSelectLarge
+import androidx.compose.material.icons.rounded.RawOn
 import androidx.compose.material.icons.rounded.Restore
 import androidx.compose.material.icons.rounded.ShutterSpeed
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.VerifiedUser
 import androidx.compose.material.icons.rounded.WbSunny
-import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -83,12 +81,11 @@ import com.luminacam.app.camera.CameraSettingsState
 import com.luminacam.app.camera.FocusControlMode
 import com.luminacam.app.camera.RootCameraStatus
 import com.luminacam.app.camera.SensorCapabilities
+import com.luminacam.app.camera.SmartRawCaptureEngine
 import com.luminacam.app.camera.WhiteBalanceControlMode
 import com.luminacam.app.model.AspectRatioMode
 import com.luminacam.app.processing.AdvancedCompPhotoConfig
 import com.luminacam.app.processing.LibPatcherConfig
-import com.luminacam.app.processing.PhotographicStyle
-import com.luminacam.app.ui.components.AiModelManagerSection
 import com.luminacam.app.ui.components.SettingsGroupCard
 import com.luminacam.app.ui.components.SettingsGroupDivider
 import com.luminacam.app.ui.components.SettingsLeadingIcon
@@ -104,6 +101,8 @@ import com.luminacam.app.ui.theme.CameraSurfaceElevated
 import com.luminacam.app.ui.theme.TextPrimary
 import com.luminacam.app.ui.theme.TextSecondary
 import java.util.Locale
+import kotlin.math.exp
+import kotlin.math.ln
 import kotlin.math.roundToInt
 
 @Composable
@@ -134,11 +133,13 @@ fun CameraSettingsScreen(
     onUpdateLibPatcher: (LibPatcherConfig) -> Unit,
     onResetLibPatcher: () -> Unit = {},
     onRestoreFactoryDefaults: () -> Unit = {},
-    onModelStateChanged: () -> Unit = {},
     onDismiss: () -> Unit
 ) {
     var expandLibPatcher by remember { mutableStateOf(false) }
     var expandSensorDetails by remember { mutableStateOf(false) }
+    val rawSupport = remember(isFrontCamera) {
+        SmartRawCaptureEngine.inspectRawSupport(context, isFrontCamera)
+    }
 
     val isoMin = (sensorCaps?.isoRange?.lower ?: 100).coerceAtLeast(50).toFloat()
     val isoMax = (sensorCaps?.isoRange?.upper ?: 3200).coerceAtLeast(isoMin.toInt() + 100).toFloat()
@@ -214,7 +215,14 @@ fun CameraSettingsScreen(
                     .padding(horizontal = 16.dp)
             ) {
                 // Status rápido dos recursos ativos
-                if (config.aiCleanupEnabled || config.hdrScapeEnabled || config.burstFusionEnabled || cameraSettings.isManualExposure) {
+                if (config.smartRawCaptureEnabled ||
+                    config.highQualityRenderingEnabled ||
+                    config.quickCaptureEnabled ||
+                    config.aiCleanupEnabled ||
+                    config.hdrScapeEnabled ||
+                    config.burstFusionEnabled ||
+                    cameraSettings.isManualExposure
+                ) {
                     Row(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         modifier = Modifier
@@ -222,8 +230,17 @@ fun CameraSettingsScreen(
                             .horizontalScroll(rememberScrollState())
                             .padding(bottom = 16.dp)
                     ) {
+                        if (config.smartRawCaptureEnabled) {
+                            ActiveStatusPill("Smart RAW")
+                        }
+                        if (config.highQualityRenderingEnabled) {
+                            ActiveStatusPill("Renderização HQ")
+                        }
+                        if (config.quickCaptureEnabled) {
+                            ActiveStatusPill("Captura rápida")
+                        }
                         if (config.aiCleanupEnabled) {
-                            ActiveStatusPill("Limpeza IA (captura única)")
+                            ActiveStatusPill("Limpeza rápida (única)")
                         }
                         if (config.hdrScapeEnabled) {
                             ActiveStatusPill("HDR Scape ativo")
@@ -231,7 +248,7 @@ fun CameraSettingsScreen(
                         if (cameraSettings.isManualExposure) {
                             ActiveStatusPill("ISO/Obturador manual")
                         }
-                        if (config.burstFusionEnabled && !config.aiCleanupEnabled) {
+                        if (config.burstFusionEnabled && !config.aiCleanupEnabled && !config.smartRawCaptureEnabled && !config.quickCaptureEnabled) {
                             ActiveStatusPill("Fusão multi-quadro")
                         }
                     }
@@ -243,6 +260,14 @@ fun CameraSettingsScreen(
                     subtitle = "Controles essenciais para nitidez e composição"
                 )
                 SettingsGroupCard {
+                    SettingsSwitchRow(
+                        title = "Captura rápida",
+                        subtitle = "Dispara na hora e processa em segundo plano, liberando o obturador",
+                        icon = Icons.Rounded.Bolt,
+                        checked = config.quickCaptureEnabled,
+                        onCheckedChange = { onUpdateConfig(config.copy(quickCaptureEnabled = it)) }
+                    )
+                    SettingsGroupDivider()
                     SettingsSwitchRow(
                         title = "Captura inteligente",
                         subtitle = "Dispara 3 fotos e preserva automaticamente a mais nítida",
@@ -359,13 +384,24 @@ fun CameraSettingsScreen(
                                 onValueChange = { onManualIsoChange(it.roundToInt()) }
                             )
                             SettingsGroupDivider()
+                            val safeMin = shutterMinMs.coerceAtLeast(0.1f)
+                            val safeMax = shutterMaxMs.coerceAtLeast(safeMin + 0.5f)
+                            val logMin = ln(safeMin.toDouble())
+                            val logMax = ln(safeMax.toDouble())
+                            val currentShutter = cameraSettings.requestedShutterMs.coerceIn(safeMin, safeMax)
+                            val shutterSliderT = ((ln(currentShutter.toDouble()) - logMin) / (logMax - logMin))
+                                .toFloat()
+                                .coerceIn(0f, 1f)
                             SettingsSliderRow(
                                 title = "Obturador solicitado",
-                                subtitle = "Aplicado tanto no visor quanto na foto final (sem auto-cancel)",
-                                valueLabel = String.format(Locale.US, "%.1f ms", cameraSettings.requestedShutterMs),
-                                value = cameraSettings.requestedShutterMs.coerceIn(shutterMinMs, shutterMaxMs),
-                                valueRange = shutterMinMs..shutterMaxMs,
-                                onValueChange = onManualShutterChange
+                                subtitle = "Escala logarítmica (${String.format(Locale.US, "%.1f", safeMin)} – ${String.format(Locale.US, "%.0f", safeMax)} ms) • isolado do flash/EV",
+                                valueLabel = String.format(Locale.US, "%.1f ms", currentShutter),
+                                value = shutterSliderT,
+                                valueRange = 0f..1f,
+                                onValueChange = { t ->
+                                    val ms = exp(logMin + t.toDouble() * (logMax - logMin)).toFloat()
+                                    onManualShutterChange(ms.coerceIn(safeMin, safeMax))
+                                }
                             )
                             SettingsGroupDivider()
                             Column(
@@ -436,18 +472,49 @@ fun CameraSettingsScreen(
 
                 Spacer(modifier = Modifier.height(22.dp))
 
-                // 3. LIMPEZA IA — CAPTURA ÚNICA (INDEPENDENTE DE HDR E MULTI-QUADRO)
+                // 3. CAPTURA RAW E RENDERIZAÇÃO HQ
                 SettingsSectionHeader(
-                    title = "Limpeza IA — Processamento avançado",
-                    subtitle = "Captura única: Real-ESRGAN-x4plus → NAFNet-SIDD-width32 → Refinamento"
+                    title = "Captura RAW e renderização HQ",
+                    subtitle = "Fusão Bayer multi-quadro em memória constante e base fotográfica natural"
                 )
                 SettingsGroupCard {
                     SettingsSwitchRow(
-                        title = "Limpeza IA — Processamento avançado",
-                        subtitle = "Usa apenas 1 foto. Nunca altera ISO/obturador nem força HDR ou rajada.",
+                        title = "Captura Inteligente RAW",
+                        subtitle = if (rawSupport.isSupported) {
+                            "Fusão RAW_SENSOR real (${rawSupport.width}×${rawSupport.height}) em memória enxuta; salva só a foto final"
+                        } else {
+                            "Sensor atual: ${rawSupport.statusLabel} (usa captura compatível como fallback)"
+                        },
+                        icon = Icons.Rounded.RawOn,
+                        checked = config.smartRawCaptureEnabled,
+                        badge = if (rawSupport.isSupported) "RAW" else null,
+                        onCheckedChange = { onUpdateConfig(config.copy(smartRawCaptureEnabled = it)) }
+                    )
+                    SettingsGroupDivider()
+                    SettingsSwitchRow(
+                        title = "Renderização Fotográfica de Alta Qualidade",
+                        subtitle = "Base natural em CIE Lab float32 (sombras, altas luzes, ruído e microcontraste) pronta para edição",
+                        icon = Icons.Rounded.HighQuality,
+                        checked = config.highQualityRenderingEnabled,
+                        badge = "HQ",
+                        onCheckedChange = { onUpdateConfig(config.copy(highQualityRenderingEnabled = it)) }
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(22.dp))
+
+                // 4. LIMPEZA RÁPIDA — CAPTURA ÚNICA (OPENCV LOCAL, SEM DOWNLOADS)
+                SettingsSectionHeader(
+                    title = "Limpeza rápida (captura única)",
+                    subtitle = "Processamento óptico local em poucos segundos, sem modelos pesados"
+                )
+                SettingsGroupCard {
+                    SettingsSwitchRow(
+                        title = "Limpeza avançada rápida",
+                        subtitle = "Usa 1 foto (OpenCV local). Nunca altera ISO/obturador nem força HDR ou rajada.",
                         icon = Icons.Rounded.AutoAwesome,
                         checked = config.aiCleanupEnabled,
-                        badge = "ÚNICA",
+                        badge = "RÁPIDA",
                         onCheckedChange = { onUpdateConfig(config.copy(aiCleanupEnabled = it)) }
                     )
                     AnimatedVisibility(visible = config.aiCleanupEnabled) {
@@ -511,9 +578,9 @@ fun CameraSettingsScreen(
                             }
                             Text(
                                 text = if (config.aiCleanupKeepOriginalResolution) {
-                                    "Fluxo: 1 foto → Real-ESRGAN → NAFNet → refinamento → retorno exato à resolução nativa via Lanczos-4."
+                                    "Fluxo rápido: 1 foto → remoção de hot-pixels → denoise YCrCb → microcontraste e nitidez seletiva → resolução nativa."
                                 } else {
-                                    "Fluxo: 1 foto → Real-ESRGAN → NAFNet → refinamento → exportação ampliada (máx. 4608 px)."
+                                    "Fluxo rápido: 1 foto → limpeza óptica local → ampliação Lanczos-4 (1,5×, máx. 4608 px)."
                                 },
                                 color = TextSecondary,
                                 fontSize = 11.sp
@@ -598,7 +665,7 @@ fun CameraSettingsScreen(
                     SettingsGroupDivider()
                     SettingsSwitchRow(
                         title = "Super-resolução",
-                        subtitle = "Usa Real-ESRGAN ONNX quando instalado ou interpolação Lanczos4",
+                        subtitle = "Ampliação óptica rápida via interpolação Lanczos-4",
                         icon = Icons.Rounded.HighQuality,
                         checked = config.aiSuperResEnabled,
                         onCheckedChange = { onUpdateConfig(config.copy(aiSuperResEnabled = it)) }
@@ -685,78 +752,12 @@ fun CameraSettingsScreen(
 
                 Spacer(modifier = Modifier.height(22.dp))
 
-                // 4. ESTILOS FOTOGRÁFICOS & LIB PATCHER
+                // 5. LIB PATCHER (AJUSTE FINO POR LENTE)
                 SettingsSectionHeader(
-                    title = "Estilos e Lib Patcher",
-                    subtitle = "Assinatura de cor, curva tonal e ajuste fino por câmera"
+                    title = "Lib Patcher",
+                    subtitle = "Ajuste fino de curva tonal, ruído, nitidez e cor por câmera"
                 )
                 SettingsGroupCard {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 14.dp)
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            SettingsLeadingIcon(icon = Icons.Rounded.ColorLens)
-                            Spacer(modifier = Modifier.width(14.dp))
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = "Estilo fotográfico",
-                                    color = TextPrimary,
-                                    fontSize = 15.sp,
-                                    fontWeight = FontWeight.Medium
-                                )
-                                Text(
-                                    text = "Atual: ${config.photographicStyle.label}",
-                                    color = TextSecondary,
-                                    fontSize = 12.sp
-                                )
-                            }
-                        }
-                        Spacer(modifier = Modifier.height(12.dp))
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .horizontalScroll(rememberScrollState())
-                        ) {
-                            PhotographicStyle.entries.forEach { style ->
-                                val selected = config.photographicStyle == style
-                                Box(
-                                    contentAlignment = Alignment.Center,
-                                    modifier = Modifier
-                                        .heightIn(min = 42.dp)
-                                        .clip(CircleShape)
-                                        .background(if (selected) AccentBlue else CameraSurface)
-                                        .clickable { onUpdateConfig(config.copy(photographicStyle = style)) }
-                                        .padding(horizontal = 14.dp, vertical = 8.dp)
-                                ) {
-                                    Text(
-                                        text = style.label,
-                                        color = if (selected) Color(0xFF061321) else TextPrimary,
-                                        fontSize = 12.sp,
-                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
-                                    )
-                                }
-                            }
-                        }
-                    }
-
-                    AnimatedVisibility(visible = config.photographicStyle != PhotographicStyle.NATURAL) {
-                        Column {
-                            SettingsGroupDivider()
-                            SettingsSliderRow(
-                                title = "Intensidade do estilo",
-                                subtitle = "Controla o peso aplicado sobre a imagem original",
-                                valueLabel = "${(config.styleIntensity * 100f).roundToInt()}%",
-                                value = config.styleIntensity,
-                                valueRange = 0f..1.5f,
-                                onValueChange = { onUpdateConfig(config.copy(styleIntensity = it)) }
-                            )
-                        }
-                    }
-
-                    SettingsGroupDivider()
 
                     // Cabeçalho expansível do Lib Patcher
                     Row(
@@ -944,20 +945,7 @@ fun CameraSettingsScreen(
 
                 Spacer(modifier = Modifier.height(22.dp))
 
-                // 6. MODELOS DE IA (ONNX RUNTIME — REAL-ESRGAN & NAFNET)
-                SettingsSectionHeader(
-                    title = "Modelos de IA (ONNX Runtime)",
-                    subtitle = "Download real e independente com verificação SHA-256 e teste no runtime ARM64 CPU"
-                )
-                SettingsGroupCard {
-                    Column(modifier = Modifier.padding(14.dp)) {
-                        AiModelManagerSection(onModelStateChanged = onModelStateChanged)
-                    }
-                }
-
-                Spacer(modifier = Modifier.height(22.dp))
-
-                // 8. SISTEMA, HARDWARE & SOBRE
+                // 6. SISTEMA, HARDWARE & SOBRE
                 SettingsSectionHeader(
                     title = "Sistema e hardware",
                     subtitle = "Diagnóstico do sensor, saída JPEG e ajustes avançados"
@@ -1054,9 +1042,14 @@ fun CameraSettingsScreen(
                             )
                             SettingsGroupDivider()
                             SettingsValueRow(
-                                title = "Motor neural",
+                                title = "Suporte RAW_SENSOR",
+                                value = if (rawSupport.isSupported) "${rawSupport.width}×${rawSupport.height}" else rawSupport.statusLabel
+                            )
+                            SettingsGroupDivider()
+                            SettingsValueRow(
+                                title = "Motor de processamento",
                                 icon = Icons.Rounded.Memory,
-                                value = "ONNX Runtime (CPU ARM64)"
+                                value = "OpenCV 4.9.0 (local, rápido)"
                             )
                         }
                     }
@@ -1088,26 +1081,26 @@ fun CameraSettingsScreen(
                             )
                         }
                     }
-                    SettingsGroupDivider()
-                    Column(
+                }
+
+                Spacer(modifier = Modifier.height(14.dp))
+
+                // Link discreto no canto inferior esquerdo
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 4.dp, bottom = 20.dp),
+                    horizontalArrangement = Arrangement.Start
+                ) {
+                    Text(
+                        text = "@marcos.venicios.0017",
+                        color = TextSecondary.copy(alpha = 0.72f),
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Normal,
                         modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(16.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Text(
-                            text = "Créditos",
-                            color = TextPrimary,
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.Medium
-                        )
-                        Text(
-                            text = "LuminaCam • Desenvolvido com foco em fotografia computacional móvel",
-                            color = TextSecondary,
-                            fontSize = 12.sp
-                        )
-                        FilledTonalButton(
-                            onClick = {
+                            .minimumInteractiveComponentSize()
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable {
                                 runCatching {
                                     val intent = Intent(
                                         Intent.ACTION_VIEW,
@@ -1121,32 +1114,11 @@ fun CameraSettingsScreen(
                                         Toast.LENGTH_SHORT
                                     ).show()
                                 }
-                            },
-                            shape = RoundedCornerShape(14.dp),
-                            colors = ButtonDefaults.filledTonalButtonColors(
-                                containerColor = CameraBlueDark,
-                                contentColor = AccentBlueLight
-                            ),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(min = 48.dp)
-                        ) {
-                            Text(
-                                text = "Instagram @marcos.venicios.0017",
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.SemiBold
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Icon(
-                                imageVector = Icons.Rounded.OpenInNew,
-                                contentDescription = null,
-                                modifier = Modifier.size(16.dp)
-                            )
-                        }
-                    }
+                            }
+                            .padding(horizontal = 6.dp, vertical = 10.dp)
+                            .testTag("instagram_credit_link")
+                    )
                 }
-
-                Spacer(modifier = Modifier.height(32.dp))
             }
         }
     }
@@ -1164,7 +1136,6 @@ private fun ActiveStatusPill(label: String) {
         modifier = Modifier
             .clip(CircleShape)
             .background(CameraBlueDark.copy(alpha = 0.85f))
-            .border(1.dp, AccentBlue.copy(alpha = 0.35f), CircleShape)
             .padding(horizontal = 12.dp, vertical = 6.dp)
     )
 }
