@@ -44,7 +44,9 @@ object AdvancedCompPhotoEngine {
         zoomRatio: Float = 1.0f,
         onProgress: (String) -> Unit = {},
         autoDownloadAuthorized: Boolean = false,
-        skipRedundantDenoise: Boolean = false
+        skipRedundantDenoise: Boolean = false,
+        captureIso: Int? = null,
+        captureExposureNs: Long? = null
     ): AdvancedProcessResult {
         val ref = frames[0]
         val nativeW = ref.width
@@ -74,8 +76,8 @@ object AdvancedCompPhotoEngine {
                 onProgress("Alinhando e fundindo quadros sub-pixel...")
                 val sr = OpenCvComputationalEngine.superResolveBurstSubPixel(
                     frames = orderedFrames,
-                    zoomRatio = maxOf(zoomRatio, if (config.aiSuperResEnabled) 1.5f else 1.0f),
-                    extraMultiplier = if (config.aiSuperResEnabled) config.extraResolutionMultiplier else 1.0f
+                    zoomRatio = zoomRatio,
+                    extraMultiplier = if (config.aiSuperResEnabled) config.extraResolutionMultiplier.coerceIn(1.0f, 2.0f) else 1.0f
                 )
                 if (sr != null) {
                     tags.add("Fusão-ECC")
@@ -136,19 +138,41 @@ object AdvancedCompPhotoEngine {
 
         coroutineContext.ensureActive()
 
-        // 7. Redução de ruído preservando texturas (evita denoise duplo após Smart RAW ou com Renderização HQ)
+        // 7. Redução adaptativa de ruído, pixels defeituosos e anti-serrilhado (sem denoise duplo após Smart RAW)
         val alreadyFused = skipRedundantDenoise || orderedFrames.size >= 2
-        if (!skipRedundantDenoise && !config.highQualityRenderingEnabled &&
+        val wantsSignalCleanup = !skipRedundantDenoise && !config.highQualityRenderingEnabled &&
             (config.aiDenoisingEnabled || detectedCategory == DetectedSceneCategory.NIGHT || detectedCategory == DetectedSceneCategory.INDOOR)
-        ) {
-            onProgress("Reduzindo ruído preservando detalhes...")
-            val lowBoost = if (isDarkScene) 0.58f else 0.34f
-            val applied = OpenCvComputationalEngine.denoiseYCrCb(
+        val wantsSoftSharpen = !config.highQualityRenderingEnabled &&
+            (config.adaptiveSharpeningEnabled || detectedCategory.sharpnessDelta > 0.05f)
+        if (wantsSignalCleanup) {
+            onProgress("Reduzindo ruído e preservando detalhes reais...")
+            val applied = PhotographicSignalProcessor.denoiseAndSuppressDefects(
                 bitmap = working,
-                lumaStrength = (lowBoost * 0.48f).coerceIn(0f, 0.65f),
-                chromaStrength = (lowBoost * 0.88f).coerceIn(0f, 0.90f)
+                hints = SignalCaptureHints(
+                    iso = captureIso,
+                    exposureTimeNs = captureExposureNs,
+                    alreadyMultiFrameFused = alreadyFused
+                ),
+                applySharpen = wantsSoftSharpen,
+                sharpenStrength = if (config.adaptiveSharpeningEnabled) 0.22f else 0.14f
             )
-            if (applied) tags.add("Denoise")
+            if (applied) {
+                tags.add("Denoise")
+                if (wantsSoftSharpen) tags.add("Nitidez")
+            }
+        } else if (wantsSoftSharpen) {
+            // Apenas nitidez suave sem re-filtrar ruído já tratado pelo Smart RAW
+            val applied = PhotographicSignalProcessor.denoiseAndSuppressDefects(
+                bitmap = working,
+                hints = SignalCaptureHints(
+                    iso = captureIso,
+                    exposureTimeNs = captureExposureNs,
+                    alreadyMultiFrameFused = true
+                ),
+                applySharpen = true,
+                sharpenStrength = if (config.adaptiveSharpeningEnabled) 0.18f else 0.12f
+            )
+            if (applied) tags.add("Nitidez")
         }
 
         coroutineContext.ensureActive()
@@ -158,7 +182,9 @@ object AdvancedCompPhotoEngine {
             onProgress("Renderizando em alta qualidade...")
             val hqOk = HighQualityPhotoRenderer.renderInPlace(
                 bitmap = working,
-                alreadyMultiFrameFused = alreadyFused
+                alreadyMultiFrameFused = alreadyFused,
+                iso = captureIso,
+                exposureTimeNs = captureExposureNs
             )
             if (hqOk) tags.add("Render-HQ")
         }
@@ -174,14 +200,11 @@ object AdvancedCompPhotoEngine {
 
         coroutineContext.ensureActive()
 
-        // 9. Super-resolução rápida via Lanczos-4 (sem bloqueio de ONNX em CPU)
-        if (config.aiSuperResEnabled && (zoomRatio >= 1.5f || config.extraResolutionMultiplier > 1.05f)) {
+        // 9. Ampliação opcional via interpolação Lanczos-4 (SOMENTE se solicitada explicitamente > 1.05x)
+        if (config.aiSuperResEnabled && config.extraResolutionMultiplier > 1.05f) {
             if (maxOf(working.width, working.height) < MAX_SAFE_DIM) {
-                onProgress("Ampliando em alta precisão (Lanczos-4)...")
-                val requestedMult = maxOf(
-                    config.extraResolutionMultiplier.coerceIn(1.0f, 2.2f),
-                    if (zoomRatio >= 1.5f) 1.35f else 1.0f
-                )
+                onProgress("Ampliando por interpolação (Lanczos-4)...")
+                val requestedMult = config.extraResolutionMultiplier.coerceIn(1.0f, 2.0f)
                 val targetMax = (maxOf(working.width, working.height) * requestedMult)
                     .roundToInt()
                     .coerceIn(maxOf(working.width, working.height), MAX_SAFE_DIM)
@@ -209,13 +232,6 @@ object AdvancedCompPhotoEngine {
         }
 
         coroutineContext.ensureActive()
-
-        // 11. Nitidez adaptativa anti-halo (pulada quando Renderização HQ já aplicou nitidez conservadora)
-        if (!config.highQualityRenderingEnabled && (config.adaptiveSharpeningEnabled || detectedCategory.sharpnessDelta > 0.05f)) {
-            val sharpAmount = if (config.adaptiveSharpeningEnabled) 0.42f else 0.25f
-            applyAdaptiveSharpening(working, sharpAmount)
-            tags.add("Nitidez")
-        }
 
         // 12. Correção óptica de vinheta
         if (config.lensCorrectionEnabled) {

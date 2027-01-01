@@ -85,6 +85,7 @@ import com.luminacam.app.camera.SmartRawCaptureEngine
 import com.luminacam.app.camera.WhiteBalanceControlMode
 import com.luminacam.app.model.AspectRatioMode
 import com.luminacam.app.processing.AdvancedCompPhotoConfig
+import com.luminacam.app.processing.HeifImageEncoder
 import com.luminacam.app.processing.LibPatcherConfig
 import com.luminacam.app.ui.components.SettingsGroupCard
 import com.luminacam.app.ui.components.SettingsGroupDivider
@@ -139,6 +140,9 @@ fun CameraSettingsScreen(
     var expandSensorDetails by remember { mutableStateOf(false) }
     val rawSupport = remember(isFrontCamera) {
         SmartRawCaptureEngine.inspectRawSupport(context, isFrontCamera)
+    }
+    val heifSupport = remember {
+        HeifImageEncoder.inspectHeifSupport()
     }
 
     val isoMin = (sensorCaps?.isoRange?.lower ?: 100).coerceAtLeast(50).toFloat()
@@ -664,8 +668,8 @@ fun CameraSettingsScreen(
                     )
                     SettingsGroupDivider()
                     SettingsSwitchRow(
-                        title = "Super-resolução",
-                        subtitle = "Ampliação óptica rápida via interpolação Lanczos-4",
+                        title = "Ampliação opcional (interpolação)",
+                        subtitle = "Desativada por padrão para preservar a resolução nativa do sensor",
                         icon = Icons.Rounded.HighQuality,
                         checked = config.aiSuperResEnabled,
                         onCheckedChange = { onUpdateConfig(config.copy(aiSuperResEnabled = it)) }
@@ -674,14 +678,14 @@ fun CameraSettingsScreen(
                         Column {
                             SettingsGroupDivider()
                             SettingsSliderRow(
-                                title = "Multiplicador de resolução",
-                                subtitle = "Amplia detalhes em fotos e zoom (máx. 4608 px)",
-                                valueLabel = String.format(Locale.US, "%.1fx", config.extraResolutionMultiplier),
-                                value = config.extraResolutionMultiplier.coerceIn(1.0f, 4.0f),
-                                valueRange = 1.0f..4.0f,
-                                steps = 5,
+                                title = "Fator de interpolação (Lanczos-4)",
+                                subtitle = "1.0x preserva resolução nativa; interpolação não cria detalhes reais (máx. 2.0x)",
+                                valueLabel = String.format(Locale.US, "%.1fx", config.extraResolutionMultiplier.coerceIn(1.0f, 2.0f)),
+                                value = config.extraResolutionMultiplier.coerceIn(1.0f, 2.0f),
+                                valueRange = 1.0f..2.0f,
+                                steps = 3,
                                 onValueChange = {
-                                    val snapped = ((it * 2f).roundToInt() / 2f).coerceIn(1.0f, 4.0f)
+                                    val snapped = ((it * 2f).roundToInt() / 2f).coerceIn(1.0f, 2.0f)
                                     onUpdateConfig(config.copy(extraResolutionMultiplier = snapped))
                                 }
                             )
@@ -948,7 +952,7 @@ fun CameraSettingsScreen(
                 // 6. SISTEMA, HARDWARE & SOBRE
                 SettingsSectionHeader(
                     title = "Sistema e hardware",
-                    subtitle = "Diagnóstico do sensor, saída JPEG e ajustes avançados"
+                    subtitle = "Diagnóstico do sensor, saída HEIF/HEIC e ajustes avançados"
                 )
                 SettingsGroupCard {
                     SettingsValueRow(
@@ -959,11 +963,11 @@ fun CameraSettingsScreen(
                     )
                     SettingsGroupDivider()
                     SettingsValueRow(
-                        title = "Qualidade JPEG",
-                        subtitle = "Compressão mínima para preservar microdetalhes",
+                        title = "Formato de saída",
+                        subtitle = "Codificação HEIF/HEIC real (.heic, sem JPEG intermediário)",
                         icon = Icons.Rounded.HighQuality,
-                        value = "98% (Máxima)",
-                        valueColor = AccentBlueLight
+                        value = if (heifSupport.isSupported) "HEIC (${heifSupport.maxQuality}%)" else "HEIC indisponível",
+                        valueColor = if (heifSupport.isSupported) AccentBlueLight else Color(0xFFFF8A80)
                     )
                     SettingsGroupDivider()
                     SettingsValueRow(
@@ -1043,13 +1047,38 @@ fun CameraSettingsScreen(
                             SettingsGroupDivider()
                             SettingsValueRow(
                                 title = "Suporte RAW_SENSOR",
-                                value = if (rawSupport.isSupported) "${rawSupport.width}×${rawSupport.height}" else rawSupport.statusLabel
+                                value = if (rawSupport.isSupported) {
+                                    "${rawSupport.width}×${rawSupport.height} (ID ${rawSupport.cameraId ?: "?"})"
+                                } else {
+                                    rawSupport.statusLabel
+                                }
+                            )
+                            if (rawSupport.discoveredRawIds.isNotEmpty() || sensorCaps?.physicalRawIds?.isNotEmpty() == true) {
+                                SettingsGroupDivider()
+                                val idsList = (rawSupport.discoveredRawIds + (sensorCaps?.physicalRawIds ?: emptyList())).distinct()
+                                SettingsValueRow(
+                                    title = "IDs RAW detectados",
+                                    value = idsList.joinToString(", ")
+                                )
+                            }
+                            SettingsGroupDivider()
+                            SettingsValueRow(
+                                title = "Codificador HEIF/HEIC",
+                                value = heifSupport.preferredEncoderName ?: "Indisponível"
+                            )
+                            SettingsGroupDivider()
+                            SettingsValueRow(
+                                title = "Perfil HEIF",
+                                value = buildString {
+                                    append(if (heifSupport.hasHardwareHeic || heifSupport.hasHardwareHevc) "Hardware" else "Software")
+                                    if (heifSupport.supportsMain10Profile) append(" • Main10 disp.") else append(" • 8-bit")
+                                }
                             )
                             SettingsGroupDivider()
                             SettingsValueRow(
                                 title = "Motor de processamento",
                                 icon = Icons.Rounded.Memory,
-                                value = "OpenCV 4.9.0 (local, rápido)"
+                                value = "OpenCV 4.9.0 (local, determinístico)"
                             )
                         }
                     }

@@ -47,6 +47,10 @@ object MultiFramePhotoProcessor {
     private const val MAX_SINGLE_DIMENSION = 4608
     private const val MAX_SUPER_RES_DIMENSION = 4608
 
+    @Volatile
+    var lastSaveError: String? = null
+        private set
+
     suspend fun processBurstBitmapsAndSave(
         context: Context,
         rawFrames: List<Bitmap>,
@@ -158,6 +162,16 @@ object MultiFramePhotoProcessor {
 
             if (bitmaps.isEmpty()) return@withContext null
 
+            // Extrai ISO e tempo de exposição reais do quadro fonte para calibrar o denoise
+            val sourceExif = frameFiles.firstOrNull()?.takeIf { it.exists() }?.let { f ->
+                runCatching { ExifInterface(f.absolutePath) }.getOrNull()
+            }
+            val captureIso = sourceExif?.getAttribute(ExifInterface.TAG_PHOTOGRAPHIC_SENSITIVITY)
+                ?.trim()?.toIntOrNull()?.takeIf { it > 0 }
+            val captureExposureNs = sourceExif?.getAttribute(ExifInterface.TAG_EXPOSURE_TIME)
+                ?.trim()?.toDoubleOrNull()?.takeIf { it > 0.0 }
+                ?.let { (it * 1_000_000_000.0).toLong() }
+
             val advActive = advancedConfig != null && advancedConfig.hasAnyActiveFeature
             val cleanupActive = advancedConfig?.aiCleanupEnabled == true
             val cleanupResult = if (cleanupActive) {
@@ -169,13 +183,17 @@ object MultiFramePhotoProcessor {
                     applyHdrScape = advancedConfig.hdrScapeEnabled,
                     hdrScapeParams = advancedConfig.toHdrScapeParams(),
                     autoDownloadAuthorized = false,
+                    iso = captureIso,
+                    exposureTimeNs = captureExposureNs,
                     onProgress = onProgress
                 ).also { res ->
                     if (advancedConfig.highQualityRenderingEnabled) {
                         onProgress("Renderizando em alta qualidade...")
                         HighQualityPhotoRenderer.renderInPlace(
                             bitmap = res.bitmap,
-                            alreadyMultiFrameFused = false
+                            alreadyMultiFrameFused = false,
+                            iso = captureIso,
+                            exposureTimeNs = captureExposureNs
                         )
                     }
                 }
@@ -188,7 +206,9 @@ object MultiFramePhotoProcessor {
                     config = advancedConfig!!,
                     zoomRatio = zoomRatio,
                     onProgress = onProgress,
-                    autoDownloadAuthorized = autoDownloadAuthorized
+                    autoDownloadAuthorized = autoDownloadAuthorized,
+                    captureIso = captureIso,
+                    captureExposureNs = captureExposureNs
                 )
             } else null
 
@@ -196,14 +216,24 @@ object MultiFramePhotoProcessor {
                 cleanupResult != null -> cleanupResult.bitmap
                 advResult != null -> advResult.bitmap
                 zoomRatio >= 2.0f && bitmaps.size >= 2 -> {
-                    OpenCvComputationalEngine.superResolveBurstSubPixel(bitmaps, zoomRatio)?.also { srBmp ->
-                        val zNorm = ((zoomRatio - 2.0f) / 6.0f).coerceIn(0f, 1f)
-                        OpenCvComputationalEngine.denoiseYCrCb(
+                    val requestedMult = if (advancedConfig?.aiSuperResEnabled == true) {
+                        advancedConfig.extraResolutionMultiplier.coerceIn(1.0f, 2.0f)
+                    } else 1.0f
+                    OpenCvComputationalEngine.superResolveBurstSubPixel(
+                        frames = bitmaps,
+                        zoomRatio = zoomRatio,
+                        extraMultiplier = requestedMult
+                    )?.also { srBmp ->
+                        PhotographicSignalProcessor.denoiseAndSuppressDefects(
                             bitmap = srBmp,
-                            lumaStrength = 0.12f + 0.10f * zNorm,
-                            chromaStrength = 0.22f + 0.16f * zNorm
+                            hints = SignalCaptureHints(
+                                iso = captureIso,
+                                exposureTimeNs = captureExposureNs,
+                                alreadyMultiFrameFused = true
+                            ),
+                            applySharpen = true,
+                            sharpenStrength = 0.16f
                         )
-                        applyHighZoomDetailReconstruction(srBmp, zoomRatio)
                     }
                 }
                 else -> null
@@ -291,7 +321,9 @@ object MultiFramePhotoProcessor {
                 zoomRatio = zoomRatio,
                 onProgress = onProgress,
                 autoDownloadAuthorized = false,
-                skipRedundantDenoise = true
+                skipRedundantDenoise = true,
+                captureIso = rawExifMeta.iso,
+                captureExposureNs = rawExifMeta.exposureTimeNs
             )
             val working = advResult.bitmap
             if (working !== cropped && !cropped.isRecycled) cropped.recycle()
@@ -315,58 +347,30 @@ object MultiFramePhotoProcessor {
     }
 
     /**
-     * Open-source Sabre-inspired multi-frame detail reconstruction:
-     * When processing multi-frame captures or zooming (>= 1.35x), upscales the noise-averaged
-     * multi-frame fusion by 1.4x–1.5x (up to 3200px) so sub-pixel details survive.
+     * Preserva a resolução nativa por padrão. Só aplica interpolação Lanczos-4 quando o usuário
+     * solicitar explicitamente extraResolutionMultiplier > 1.05x (limitado a 2.0x).
      */
     private fun applySuperResolutionIfNeeded(
         source: Bitmap,
-        zoomRatio: Float,
+        @Suppress("UNUSED_PARAMETER") zoomRatio: Float,
         extraResolutionMultiplier: Float = 1.0f
     ): Bitmap {
-        val isHighZoom = zoomRatio >= 2.0f
-        val shouldUpscale = (zoomRatio >= 1.35f)
-        if (!shouldUpscale) return source
-
-        // At high digital zoom (>= 2.5x, e.g. 4x-8x), clean digital-zoom chroma/luma artifacts first
-        if (zoomRatio >= 2.5f) {
-            val zNorm = ((zoomRatio - 2.0f) / 6.0f).coerceIn(0f, 1f)
-            OpenCvComputationalEngine.denoiseYCrCb(
-                bitmap = source,
-                lumaStrength = 0.14f + 0.14f * zNorm,
-                chromaStrength = 0.25f + 0.20f * zNorm
-            )
-        }
+        val requestedMult = extraResolutionMultiplier.coerceIn(1.0f, 2.0f)
+        if (requestedMult <= 1.05f) return source
 
         val maxSide = maxOf(source.width, source.height)
-        val upscaled = if (maxSide < MAX_SUPER_RES_DIMENSION) {
-            val zoomFactor = if (isHighZoom) {
-                1.45f + ((zoomRatio - 2.0f) / 6.0f).coerceIn(0f, 1f) * 0.30f
-            } else {
-                1.45f
-            }
-            val targetMax = (maxSide * zoomFactor * extraResolutionMultiplier.coerceIn(1.0f, 4.0f)).roundToInt().coerceAtMost(MAX_SUPER_RES_DIMENSION)
-            val scale = targetMax.toFloat() / maxSide.toFloat()
-            if (scale > 1.05f) {
-                OpenCvComputationalEngine.upscaleLanczos4(source, targetMax)
-                    ?: Bitmap.createScaledBitmap(
-                        source,
-                        (source.width * scale).roundToInt().coerceAtLeast(1),
-                        (source.height * scale).roundToInt().coerceAtLeast(1),
-                        true
-                    )
-            } else {
-                source
-            }
-        } else {
-            source
-        }
+        if (maxSide >= MAX_SUPER_RES_DIMENSION) return source
 
-        // Automatic high-zoom detail & microcontrast reconstruction (leaves 1x photos 100% untouched)
-        if (isHighZoom) {
-            applyHighZoomDetailReconstruction(upscaled, zoomRatio)
-        }
-        return upscaled
+        val targetMax = (maxSide * requestedMult).roundToInt().coerceAtMost(MAX_SUPER_RES_DIMENSION)
+        val scale = targetMax.toFloat() / maxSide.toFloat()
+        if (scale <= 1.05f) return source
+
+        return OpenCvComputationalEngine.upscaleLanczos4(source, targetMax)
+            ?: PhotographicSignalProcessor.resampleOnce(
+                source,
+                (source.width * scale).roundToInt().coerceAtLeast(1),
+                (source.height * scale).roundToInt().coerceAtLeast(1)
+            )
     }
 
     /**
@@ -1627,50 +1631,21 @@ object MultiFramePhotoProcessor {
         prefix: String,
         sourceExifFile: File? = null
     ): Uri? {
-        val filename = "${prefix}_${System.currentTimeMillis()}.jpg"
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val values = ContentValues().apply {
-                put(MediaStore.Images.Media.DISPLAY_NAME, filename)
-                put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
-                put(
-                    MediaStore.Images.Media.RELATIVE_PATH,
-                    "${Environment.DIRECTORY_PICTURES}/LuminaCam"
-                )
-                put(MediaStore.Images.Media.IS_PENDING, 1)
+        val sourceExif = sourceExifFile?.takeIf { it.exists() }?.let { f ->
+            runCatching { ExifInterface(f.absolutePath) }.getOrNull()
+        }
+        val exifBytes = runCatching {
+            ExifPayloadBuilder.buildFromExifInterface(sourceExif, bitmap.width, bitmap.height)
+        }.getOrNull()
+        return when (val result = HeifImageEncoder.saveHeifToGallery(context, bitmap, prefix, exifBytes)) {
+            is HeifSaveResult.Success -> {
+                lastSaveError = null
+                result.uri
             }
-            val resolver = context.contentResolver
-            val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
-                ?: return null
-            resolver.openOutputStream(uri)?.use { out ->
-                bitmap.compress(Bitmap.CompressFormat.JPEG, 98, out)
+            is HeifSaveResult.Failure -> {
+                lastSaveError = result.reason
+                null
             }
-            if (sourceExifFile != null && sourceExifFile.exists()) {
-                copyExifMetadataToUri(context, sourceExifFile, uri, bitmap.width, bitmap.height)
-            }
-            values.clear()
-            values.put(MediaStore.Images.Media.IS_PENDING, 0)
-            resolver.update(uri, values, null, null)
-            uri
-        } else {
-            @Suppress("DEPRECATION")
-            val dir = File(
-                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES),
-                "LuminaCam"
-            )
-            if (!dir.exists()) dir.mkdirs()
-            val outFile = File(dir, filename)
-            FileOutputStream(outFile).use { out ->
-                bitmap.compress(Bitmap.CompressFormat.JPEG, 98, out)
-            }
-            if (sourceExifFile != null && sourceExifFile.exists()) {
-                copyExifMetadataToFile(sourceExifFile, outFile, bitmap.width, bitmap.height)
-            }
-            val values = ContentValues().apply {
-                put(MediaStore.Images.Media.DATA, outFile.absolutePath)
-                put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
-            }
-            context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
-                ?: Uri.fromFile(outFile)
         }
     }
 
@@ -1680,56 +1655,18 @@ object MultiFramePhotoProcessor {
         prefix: String,
         rawMeta: SmartRawExifMeta
     ): Uri? {
-        val filename = "${prefix}_${System.currentTimeMillis()}.jpg"
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val values = ContentValues().apply {
-                put(MediaStore.Images.Media.DISPLAY_NAME, filename)
-                put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
-                put(
-                    MediaStore.Images.Media.RELATIVE_PATH,
-                    "${Environment.DIRECTORY_PICTURES}/LuminaCam"
-                )
-                put(MediaStore.Images.Media.IS_PENDING, 1)
+        val exifBytes = runCatching {
+            ExifPayloadBuilder.buildFromRawMeta(rawMeta, bitmap.width, bitmap.height)
+        }.getOrNull()
+        return when (val result = HeifImageEncoder.saveHeifToGallery(context, bitmap, prefix, exifBytes)) {
+            is HeifSaveResult.Success -> {
+                lastSaveError = null
+                result.uri
             }
-            val resolver = context.contentResolver
-            val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
-                ?: return null
-            resolver.openOutputStream(uri)?.use { out ->
-                bitmap.compress(Bitmap.CompressFormat.JPEG, 98, out)
+            is HeifSaveResult.Failure -> {
+                lastSaveError = result.reason
+                null
             }
-            runCatching {
-                resolver.openFileDescriptor(uri, "rw")?.use { pfd ->
-                    val exif = ExifInterface(pfd.fileDescriptor)
-                    writeRawMetaToExif(exif, rawMeta, bitmap.width, bitmap.height)
-                    exif.saveAttributes()
-                }
-            }
-            values.clear()
-            values.put(MediaStore.Images.Media.IS_PENDING, 0)
-            resolver.update(uri, values, null, null)
-            uri
-        } else {
-            @Suppress("DEPRECATION")
-            val dir = File(
-                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES),
-                "LuminaCam"
-            )
-            if (!dir.exists()) dir.mkdirs()
-            val outFile = File(dir, filename)
-            FileOutputStream(outFile).use { out ->
-                bitmap.compress(Bitmap.CompressFormat.JPEG, 98, out)
-            }
-            runCatching {
-                val exif = ExifInterface(outFile.absolutePath)
-                writeRawMetaToExif(exif, rawMeta, bitmap.width, bitmap.height)
-                exif.saveAttributes()
-            }
-            val values = ContentValues().apply {
-                put(MediaStore.Images.Media.DATA, outFile.absolutePath)
-                put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
-            }
-            context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
-                ?: Uri.fromFile(outFile)
         }
     }
 

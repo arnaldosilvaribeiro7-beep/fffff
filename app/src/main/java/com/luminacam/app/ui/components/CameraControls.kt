@@ -1002,7 +1002,11 @@ fun PhotoPreviewDialog(
                     label = "Compartilhar",
                     tint = TextPrimary
                 ) {
-                    val mime = if (currentPhoto.isVideo) "video/mp4" else "image/jpeg"
+                    val mime = if (currentPhoto.isVideo) {
+                        "video/mp4"
+                    } else {
+                        context.contentResolver.getType(currentPhoto.uri) ?: "image/heic"
+                    }
                     val shareIntent = Intent(Intent.ACTION_SEND).apply {
                         type = mime
                         putExtra(Intent.EXTRA_STREAM, currentPhoto.uri)

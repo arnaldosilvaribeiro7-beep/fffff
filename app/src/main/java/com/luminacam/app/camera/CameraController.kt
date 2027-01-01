@@ -58,6 +58,7 @@ import com.luminacam.app.model.NormalizedRect
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -983,7 +984,26 @@ class CameraController(private val context: Context) {
     }
 
     fun unbindForRawCapture() {
+        bindGeneration++
+        camera = null
+        imageCapture = null
+        videoCapture = null
         runCatching { cameraProvider?.unbindAll() }
+    }
+
+    /**
+     * Libera a sessão CameraX na thread principal, invalida callbacks antigos e aguarda
+     * o HAL3 devolver o dispositivo antes de abrir a sessão Camera2 RAW_SENSOR.
+     */
+    suspend fun unbindAndWaitForRelease(settleDelayMs: Long = 220L) {
+        withContext(Dispatchers.Main) {
+            bindGeneration++
+            camera = null
+            imageCapture = null
+            videoCapture = null
+            runCatching { cameraProvider?.unbindAll() }
+        }
+        delay(settleDelayMs.coerceAtLeast(100L))
     }
 
     /**

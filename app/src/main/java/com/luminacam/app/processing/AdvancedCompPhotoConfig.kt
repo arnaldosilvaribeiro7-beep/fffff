@@ -12,8 +12,8 @@ data class AdvancedCompPhotoConfig(
     // Desfoque de retrato óptico suave (sem MediaPipe)
     val aiPortraitSegEnabled: Boolean = false,
     val portraitBlurStrength: Float = 0.0f,
-    // Super-Resolução óptica rápida (Lanczos-4)
-    val aiSuperResEnabled: Boolean = true,
+    // Ampliação opcional por interpolação (desativada por padrão para preservar resolução nativa)
+    val aiSuperResEnabled: Boolean = false,
     val extraResolutionMultiplier: Float = 1.0f,
     val aiDenoisingEnabled: Boolean = true,
     val aiLowLightEnabled: Boolean = false,
@@ -107,8 +107,8 @@ data class AdvancedCompPhotoConfig(
                 aiSceneRecognitionEnabled = prefs.getBoolean(KEY_AI_SCENE, true),
                 aiPortraitSegEnabled = prefs.getBoolean(KEY_AI_PORTRAIT, false),
                 portraitBlurStrength = prefs.getFloat(KEY_PORTRAIT_BLUR, 0.0f).coerceIn(0f, 1f),
-                aiSuperResEnabled = prefs.getBoolean(KEY_AI_SR, true),
-                extraResolutionMultiplier = prefs.getFloat(KEY_EXTRA_RES_MULT, 1.0f).coerceIn(1.0f, 4.0f),
+                aiSuperResEnabled = prefs.getBoolean(KEY_AI_SR, false),
+                extraResolutionMultiplier = prefs.getFloat(KEY_EXTRA_RES_MULT, 1.0f).coerceIn(1.0f, 2.0f),
                 aiDenoisingEnabled = prefs.getBoolean(KEY_AI_DENOISE, true),
                 aiLowLightEnabled = prefs.getBoolean(KEY_AI_LOW_LIGHT, false),
                 aiCleanupEnabled = prefs.getBoolean(KEY_AI_CLEANUP_ENABLED, false),
@@ -140,7 +140,7 @@ data class AdvancedCompPhotoConfig(
                 .putBoolean(KEY_AI_PORTRAIT, config.aiPortraitSegEnabled)
                 .putFloat(KEY_PORTRAIT_BLUR, config.portraitBlurStrength.coerceIn(0f, 1f))
                 .putBoolean(KEY_AI_SR, config.aiSuperResEnabled)
-                .putFloat(KEY_EXTRA_RES_MULT, config.extraResolutionMultiplier.coerceIn(1.0f, 4.0f))
+                .putFloat(KEY_EXTRA_RES_MULT, config.extraResolutionMultiplier.coerceIn(1.0f, 2.0f))
                 .putBoolean(KEY_AI_DENOISE, config.aiDenoisingEnabled)
                 .putBoolean(KEY_AI_LOW_LIGHT, config.aiLowLightEnabled)
                 .putBoolean(KEY_AI_CLEANUP_ENABLED, config.aiCleanupEnabled)

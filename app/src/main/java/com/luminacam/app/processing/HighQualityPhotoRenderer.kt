@@ -27,7 +27,9 @@ object HighQualityPhotoRenderer {
 
     fun renderInPlace(
         bitmap: Bitmap,
-        alreadyMultiFrameFused: Boolean = false
+        alreadyMultiFrameFused: Boolean = false,
+        iso: Int? = null,
+        exposureTimeNs: Long? = null
     ): Boolean {
         if (!OpenCvComputationalEngine.ensureInitialized()) return false
         val rgba = Mat()
@@ -55,25 +57,32 @@ object HighQualityPhotoRenderer {
             val a = labChannels[1]
             val b = labChannels[2]
 
-            // Mede nível de ruído e luminância real da cena
+            // Mede nível de ruído, ISO real (quando disponível) e luminância da cena
             val noiseSigma = estimateChannelNoise(l)
             val meanL = Core.mean(l).`val`[0].toFloat().coerceIn(5f, 95f)
             val darkFactor = ((50f - meanL) / 38f).coerceIn(0f, 1f)
+            val isoFactor = if (iso != null && iso > 0) {
+                ((iso - 100f) / 1500f).coerceIn(0f, 1f)
+            } else {
+                darkFactor * 0.7f
+            }
+            @Suppress("UNUSED_VARIABLE")
+            val hasLongExposure = (exposureTimeNs ?: 0L) >= 100_000_000L
 
             // D. Redução de ruído adaptativa (nunca aplica denoise agressivo nem duplo após Smart RAW!)
             val chromaSigma = if (alreadyMultiFrameFused) {
-                0.85
+                (0.75 + isoFactor * 0.45).coerceIn(0.7, 1.3)
             } else {
-                (1.1 + darkFactor * 1.4).coerceIn(1.0, 2.6)
+                (1.1 + max(darkFactor, isoFactor) * 1.4).coerceIn(1.0, 2.6)
             }
             Imgproc.GaussianBlur(a, a, Size(0.0, 0.0), chromaSigma)
             Imgproc.GaussianBlur(b, b, Size(0.0, 0.0), chromaSigma)
 
-            if (!alreadyMultiFrameFused && noiseSigma > 0.9f) {
+            if (!alreadyMultiFrameFused && (noiseSigma > 0.85f || isoFactor > 0.35f)) {
                 val lSmooth = Mat()
-                val sigmaColor = (2.2 + noiseSigma * 1.8).coerceIn(2.0, 5.8)
+                val sigmaColor = (2.0 + noiseSigma * 1.6 + isoFactor * 2.0).coerceIn(2.0, 6.2)
                 Imgproc.bilateralFilter(l, lSmooth, 5, sigmaColor, 3.5)
-                val blend = (0.14 + darkFactor * 0.22).coerceIn(0.12, 0.36)
+                val blend = (0.14 + max(darkFactor, isoFactor) * 0.24).coerceIn(0.12, 0.40)
                 Core.addWeighted(l, 1.0 - blend, lSmooth, blend, 0.0, l)
                 lSmooth.release()
             }
@@ -87,8 +96,8 @@ object HighQualityPhotoRenderer {
             // B. Separação suave de cores próximas (verdes, azuis e terrosos) sem saturação exagerada
             applyNaturalColorSeparation(a, b, l)
 
-            // E. Nitidez conservadora SNR-gated (excelente base para edição no Snapseed)
-            applyConservativeOutputSharpen(l, noiseSigma)
+            // E. Nitidez conservadora com rampa suave (soft-knee, sem serrilhado nem halos)
+            applyConservativeOutputSharpen(l, noiseSigma + isoFactor * 1.1f)
 
             // Reconverte Lab float32 -> RGB 8-bit preservando profundidade tonal sem banding
             val merged = Mat()
@@ -249,13 +258,14 @@ object HighQualityPhotoRenderer {
     private fun applyConservativeOutputSharpen(l: Mat, noiseSigma: Float) {
         val blur = Mat()
         try {
-            Imgproc.GaussianBlur(l, blur, Size(0.0, 0.0), 0.95)
+            Imgproc.GaussianBlur(l, blur, Size(0.0, 0.0), 1.05)
             val rows = l.rows()
             val cols = l.cols()
             val rL = FloatArray(cols)
             val rB = FloatArray(cols)
-            val threshold = (0.45f + noiseSigma * 0.35f).coerceIn(0.4f, 1.4f)
-            val gain = if (noiseSigma > 2.2f) 0.16f else 0.24f
+            val kneeLow = (0.40f + noiseSigma * 0.30f).coerceIn(0.35f, 1.25f)
+            val kneeHigh = kneeLow + 1.6f
+            val gain = if (noiseSigma > 2.4f) 0.14f else 0.20f
 
             for (y in 0 until rows) {
                 l.get(y, 0, rL)
@@ -263,11 +273,14 @@ object HighQualityPhotoRenderer {
                 for (x in 0 until cols) {
                     val diff = rL[x] - rB[x]
                     val ad = abs(diff)
-                    if (ad <= threshold) continue
-                    val capped = if (diff > 0f) (ad - threshold).coerceAtMost(4.5f)
-                    else -(ad - threshold).coerceAtMost(4.5f)
-                    val lumaMask = ((rL[x] - 10f) / 25f).coerceIn(0.25f, 1f)
-                    rL[x] = (rL[x] + capped * gain * lumaMask).coerceIn(0f, 100f)
+                    // Rampa contínua (soft-knee) em vez de corte binário para evitar serrilhado
+                    val coring = ((ad - kneeLow) / (kneeHigh - kneeLow)).coerceIn(0f, 1f)
+                    if (coring <= 0f) continue
+                    val smoothWeight = coring * coring * (3f - 2f * coring)
+                    // Compressão anti-halo (tanh-like) para bordas finas e cabelos
+                    val capped = diff / (1f + ad / 5.5f)
+                    val lumaMask = ((rL[x] - 8f) / 24f).coerceIn(0.22f, 1f)
+                    rL[x] = (rL[x] + capped * gain * smoothWeight * lumaMask).coerceIn(0f, 100f)
                 }
                 l.put(y, 0, rL)
             }

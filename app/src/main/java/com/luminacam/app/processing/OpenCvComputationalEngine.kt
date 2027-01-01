@@ -197,14 +197,10 @@ object OpenCvComputationalEngine {
         if (srcW < 32 || srcH < 32) return null
 
         val maxSide = maxOf(srcW, srcH)
-        val baseDesired = when {
-            zoomRatio >= 4.0f -> 1.85f
-            zoomRatio >= 2.0f -> 1.55f
-            else -> 1.25f
-        }
-        val desiredScale = (baseDesired * extraMultiplier.coerceIn(1.0f, 2.5f)).coerceIn(1.0f, 2.2f)
+        // Preserva resolução nativa por padrão; só interpola se o usuário pedir explicitamente (> 1.05x)
+        val requestedMult = if (extraMultiplier > 1.05f) extraMultiplier.coerceIn(1.0f, 2.0f) else 1.0f
         val maxTargetDim = 4608
-        val targetMax = (maxSide * desiredScale).roundToInt().coerceIn(maxSide, maxTargetDim)
+        val targetMax = (maxSide * requestedMult).roundToInt().coerceIn(maxSide, maxTargetDim)
         val scale = (targetMax.toFloat() / maxSide.toFloat()).coerceAtLeast(1.0f)
         val dstW = (srcW * scale).roundToInt().coerceAtLeast(srcW)
         val dstH = (srcH * scale).roundToInt().coerceAtLeast(srcH)

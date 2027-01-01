@@ -4,6 +4,8 @@
     android:versionName="1.0.0"
     tools:replace="android:versionName">
 
+    <uses-sdk tools:overrideLibrary="androidx.heifwriter" />
+
     <uses-feature
         android:name="android.hardware.camera"
         android:required="true" />

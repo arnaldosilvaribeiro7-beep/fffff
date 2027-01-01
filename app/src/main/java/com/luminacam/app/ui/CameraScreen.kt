@@ -82,6 +82,7 @@ import com.luminacam.app.camera.CameraSettingsState
 import com.luminacam.app.camera.ExposureControlMode
 import com.luminacam.app.camera.FocusControlMode
 import com.luminacam.app.camera.HorizonSensor
+import com.luminacam.app.camera.RawCaptureOutcome
 import com.luminacam.app.camera.RootCameraStatus
 import com.luminacam.app.camera.RootCameraTuner
 import com.luminacam.app.camera.SmartRawCaptureEngine
@@ -203,14 +204,16 @@ fun CameraScreen() {
         cameraController.applySettingsLive(next)
     }
 
-    LaunchedEffect(rootCameraEnabled, advancedConfig.smartRawCaptureEnabled) {
-        rootStatus = if (rootCameraEnabled) {
-            RootCameraTuner.applyRootCameraTuning(
+    LaunchedEffect(rootCameraEnabled, advancedConfig.smartRawCaptureEnabled, useFrontCamera) {
+        if (rootCameraEnabled) {
+            rootStatus = RootCameraTuner.applyRootCameraTuning(
                 freezeActive = false,
                 rawCapturePreferred = advancedConfig.smartRawCaptureEnabled
             )
+            // Re-inspeciona o sensor após ajustes Root/HAL3 para atualizar detecção RAW real
+            CameraCapabilities.inspect(context, useFrontCamera)?.let { sensorCaps = it }
         } else {
-            null
+            rootStatus = null
         }
     }
 
@@ -490,9 +493,9 @@ fun CameraScreen() {
             if (snapshotConfig.smartRawCaptureEnabled) {
                 val rawInfo = SmartRawCaptureEngine.inspectRawSupport(context, snapshotFront)
                 if (rawInfo.isSupported) {
-                    captureState = CaptureProgressState.CapturingFrames(0, 1, "Preparando sensor RAW...")
-                    cameraController.unbindForRawCapture()
-                    val rawResult = try {
+                    captureState = CaptureProgressState.CapturingFrames(0, 1, "Liberando sensor para RAW...")
+                    cameraController.unbindAndWaitForRelease(settleDelayMs = 240L)
+                    val outcome = try {
                         SmartRawCaptureEngine.captureAndFuse(
                             context = context,
                             isFrontCamera = snapshotFront,
@@ -508,91 +511,117 @@ fun CameraScreen() {
                         rawRebindTrigger++
                     }
 
-                    if (rawResult != null) {
-                        handledByRaw = true
-                        val modeLabel = buildString {
-                            append(if (snapshotMode == CameraMode.PORTRAIT) "Retrato" else "Foto")
-                            append(" • RAW (${rawResult.framesFused}q)")
-                            if (snapshotConfig.highQualityRenderingEnabled) append(" • HQ")
-                            if (snapshotConfig.hdrScapeEnabled) append(" • HDR")
-                        }
-                        if (snapshotConfig.quickCaptureEnabled) {
-                            captureState = CaptureProgressState.Idle
-                            backgroundSavingCount++
-                            scope.launch {
-                                try {
-                                    val savedUri = MultiFramePhotoProcessor.processFusedRawAndSave(
-                                        context = context,
-                                        fusedRawBitmap = rawResult.bitmap,
-                                        rawExifMeta = rawResult.exifMeta,
-                                        cameraMode = snapshotMode,
-                                        aspectRatioMode = snapshotAspectRatio,
-                                        libPatcher = snapshotLibPatcher,
-                                        isFrontCamera = snapshotFront,
-                                        zoomRatio = snapshotZoom,
-                                        advancedConfig = snapshotConfig
-                                    )
-                                    if (savedUri != null) {
-                                        lastPhoto = CapturedPhoto(
-                                            uri = savedUri,
-                                            frameCount = rawResult.framesFused,
-                                            timestampMillis = System.currentTimeMillis(),
-                                            modeLabel = modeLabel
+                    when (outcome) {
+                        is RawCaptureOutcome.Success -> {
+                            val rawResult = outcome.result
+                            handledByRaw = true
+                            val modeLabel = buildString {
+                                append(if (snapshotMode == CameraMode.PORTRAIT) "Retrato" else "Foto")
+                                append(" • RAW (${rawResult.framesFused}q) • HEIC")
+                                if (snapshotConfig.highQualityRenderingEnabled) append(" • HQ")
+                                if (snapshotConfig.hdrScapeEnabled) append(" • HDR")
+                            }
+                            if (snapshotConfig.quickCaptureEnabled) {
+                                captureState = CaptureProgressState.Idle
+                                backgroundSavingCount++
+                                scope.launch {
+                                    try {
+                                        val savedUri = MultiFramePhotoProcessor.processFusedRawAndSave(
+                                            context = context,
+                                            fusedRawBitmap = rawResult.bitmap,
+                                            rawExifMeta = rawResult.exifMeta,
+                                            cameraMode = snapshotMode,
+                                            aspectRatioMode = snapshotAspectRatio,
+                                            libPatcher = snapshotLibPatcher,
+                                            isFrontCamera = snapshotFront,
+                                            zoomRatio = snapshotZoom,
+                                            advancedConfig = snapshotConfig
                                         )
-                                        Toast.makeText(
-                                            context,
-                                            "RAW salvo (${rawResult.framesFused}/${rawResult.framesCaptured} quadros)",
-                                            Toast.LENGTH_SHORT
-                                        ).show()
+                                        if (savedUri != null) {
+                                            lastPhoto = CapturedPhoto(
+                                                uri = savedUri,
+                                                frameCount = rawResult.framesFused,
+                                                timestampMillis = System.currentTimeMillis(),
+                                                modeLabel = modeLabel
+                                            )
+                                            Toast.makeText(
+                                                context,
+                                                "RAW salvo em HEIC (${rawResult.framesFused}/${rawResult.framesCaptured} quadros)",
+                                                Toast.LENGTH_SHORT
+                                            ).show()
+                                        } else {
+                                            val err = MultiFramePhotoProcessor.lastSaveError ?: "erro no codificador HEIC"
+                                            Toast.makeText(
+                                                context,
+                                                "Falha ao salvar HEIC: $err",
+                                                Toast.LENGTH_LONG
+                                            ).show()
+                                        }
+                                    } finally {
+                                        backgroundSavingCount = (backgroundSavingCount - 1).coerceAtLeast(0)
                                     }
-                                } finally {
-                                    backgroundSavingCount = (backgroundSavingCount - 1).coerceAtLeast(0)
                                 }
-                            }
-                        } else {
-                            captureState = CaptureProgressState.ProcessingPhoto("Finalizando fotografia RAW...")
-                            val savedUri = MultiFramePhotoProcessor.processFusedRawAndSave(
-                                context = context,
-                                fusedRawBitmap = rawResult.bitmap,
-                                rawExifMeta = rawResult.exifMeta,
-                                cameraMode = snapshotMode,
-                                aspectRatioMode = snapshotAspectRatio,
-                                libPatcher = snapshotLibPatcher,
-                                isFrontCamera = snapshotFront,
-                                zoomRatio = snapshotZoom,
-                                advancedConfig = snapshotConfig,
-                                onProgress = { stage ->
-                                    captureState = CaptureProgressState.ProcessingPhoto(stage)
-                                }
-                            )
-                            if (savedUri != null) {
-                                lastPhoto = CapturedPhoto(
-                                    uri = savedUri,
-                                    frameCount = rawResult.framesFused,
-                                    timestampMillis = System.currentTimeMillis(),
-                                    modeLabel = modeLabel
+                            } else {
+                                captureState = CaptureProgressState.ProcessingPhoto("Finalizando fotografia RAW...")
+                                val savedUri = MultiFramePhotoProcessor.processFusedRawAndSave(
+                                    context = context,
+                                    fusedRawBitmap = rawResult.bitmap,
+                                    rawExifMeta = rawResult.exifMeta,
+                                    cameraMode = snapshotMode,
+                                    aspectRatioMode = snapshotAspectRatio,
+                                    libPatcher = snapshotLibPatcher,
+                                    isFrontCamera = snapshotFront,
+                                    zoomRatio = snapshotZoom,
+                                    advancedConfig = snapshotConfig,
+                                    onProgress = { stage ->
+                                        captureState = CaptureProgressState.ProcessingPhoto(stage)
+                                    }
                                 )
-                                Toast.makeText(
-                                    context,
-                                    "RAW salvo (${rawResult.framesFused}/${rawResult.framesCaptured} quadros)",
-                                    Toast.LENGTH_SHORT
-                                ).show()
+                                if (savedUri != null) {
+                                    lastPhoto = CapturedPhoto(
+                                        uri = savedUri,
+                                        frameCount = rawResult.framesFused,
+                                        timestampMillis = System.currentTimeMillis(),
+                                        modeLabel = modeLabel
+                                    )
+                                    Toast.makeText(
+                                        context,
+                                        "RAW salvo em HEIC (${rawResult.framesFused}/${rawResult.framesCaptured} quadros)",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                } else {
+                                    val err = MultiFramePhotoProcessor.lastSaveError ?: "erro no codificador HEIC"
+                                    Toast.makeText(
+                                        context,
+                                        "Falha ao salvar HEIC: $err",
+                                        Toast.LENGTH_LONG
+                                    ).show()
+                                }
+                                captureState = CaptureProgressState.Idle
                             }
-                            captureState = CaptureProgressState.Idle
                         }
-                    } else {
-                        Toast.makeText(
-                            context,
-                            "RAW indisponível neste sensor — usando captura compatível",
-                            Toast.LENGTH_SHORT
-                        ).show()
-                        delay(350L)
+                        is RawCaptureOutcome.SessionError -> {
+                            Toast.makeText(
+                                context,
+                                "Falha na sessão Camera2 RAW (${outcome.reason}) — usando captura compatível",
+                                Toast.LENGTH_LONG
+                            ).show()
+                            delay(420L)
+                        }
+                        is RawCaptureOutcome.Unavailable -> {
+                            Toast.makeText(
+                                context,
+                                "RAW indisponível (${outcome.reason}) — usando captura compatível",
+                                Toast.LENGTH_LONG
+                            ).show()
+                            delay(350L)
+                        }
                     }
                 } else {
                     Toast.makeText(
                         context,
                         "RAW indisponível (${rawInfo.statusLabel}) — usando captura compatível",
-                        Toast.LENGTH_SHORT
+                        Toast.LENGTH_LONG
                     ).show()
                 }
             }
@@ -634,7 +663,10 @@ fun CameraScreen() {
                                     timestampMillis = System.currentTimeMillis(),
                                     modeLabel = modeLabel
                                 )
-                                Toast.makeText(context, "Foto salva na Galeria", Toast.LENGTH_SHORT).show()
+                                Toast.makeText(context, "Foto salva em HEIC na Galeria", Toast.LENGTH_SHORT).show()
+                            } else {
+                                val err = MultiFramePhotoProcessor.lastSaveError ?: "erro no codificador HEIC"
+                                Toast.makeText(context, "Falha ao salvar HEIC: $err", Toast.LENGTH_LONG).show()
                             }
                         } finally {
                             backgroundSavingCount = (backgroundSavingCount - 1).coerceAtLeast(0)
@@ -696,7 +728,10 @@ fun CameraScreen() {
                             timestampMillis = System.currentTimeMillis(),
                             modeLabel = modeLabel
                         )
-                        Toast.makeText(context, "Foto salva na Galeria", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(context, "Foto salva em HEIC na Galeria", Toast.LENGTH_SHORT).show()
+                    } else {
+                        val err = MultiFramePhotoProcessor.lastSaveError ?: "erro no codificador HEIC"
+                        Toast.makeText(context, "Falha ao salvar HEIC: $err", Toast.LENGTH_LONG).show()
                     }
                 }
                 captureState = CaptureProgressState.Idle
@@ -742,7 +777,10 @@ fun CameraScreen() {
                         timestampMillis = System.currentTimeMillis(),
                         modeLabel = modeLabel
                     )
-                    Toast.makeText(context, "Foto salva na Galeria", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(context, "Foto salva em HEIC na Galeria", Toast.LENGTH_SHORT).show()
+                } else {
+                    val err = MultiFramePhotoProcessor.lastSaveError ?: "erro no codificador HEIC"
+                    Toast.makeText(context, "Falha ao salvar HEIC: $err", Toast.LENGTH_LONG).show()
                 }
             }
             captureState = CaptureProgressState.Idle

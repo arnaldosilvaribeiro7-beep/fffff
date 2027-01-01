@@ -93,7 +93,8 @@ dependencies {
     // OpenCV Android SDK (prebuilt AAR on Maven Central - no NDK build required)
     implementation("org.opencv:opencv:4.9.0")
 
-    // Exif & Coroutines
+    // Exif, HEIF/HEIC & Coroutines
     implementation("androidx.exifinterface:exifinterface:1.3.7")
+    implementation("androidx.heifwriter:heifwriter:1.0.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
 }

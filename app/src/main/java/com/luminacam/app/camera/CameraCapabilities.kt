@@ -26,7 +26,11 @@ data class SensorCapabilities(
     val isoRange: Range<Int>?,
     val exposureTimeRangeNs: Range<Long>?,
     val minimumFocusDistance: Float,
-    val maxOutputSizeLabel: String
+    val maxOutputSizeLabel: String,
+    val rawCameraId: String? = null,
+    val rawSizeLabel: String = "—",
+    val rawDiagnosis: String = "",
+    val physicalRawIds: List<String> = emptyList()
 ) {
     /**
      * Verdadeiro apenas quando o HAL realmente anuncia AE_MODE_OFF + MANUAL_SENSOR + faixas válidas.
@@ -57,10 +61,27 @@ object CameraCapabilities {
             } else {
                 CameraCharacteristics.LENS_FACING_BACK
             }
-            val camId = manager.cameraIdList.firstOrNull { id ->
-                manager.getCameraCharacteristics(id)
-                    .get(CameraCharacteristics.LENS_FACING) == targetFacing
-            } ?: return null
+
+            // Inspeciona TODAS as câmeras com a mesma orientação (não apenas a primeira da lista!)
+            val matchingIds = manager.cameraIdList.filter { id ->
+                runCatching {
+                    manager.getCameraCharacteristics(id)
+                        .get(CameraCharacteristics.LENS_FACING) == targetFacing
+                }.getOrDefault(false)
+            }
+            if (matchingIds.isEmpty()) return null
+
+            val rawInfo = SmartRawCaptureEngine.inspectRawSupport(context, isFront)
+            // Prefere a câmera principal com melhor combinação de RAW_SENSOR + resolução
+            val camId = if (rawInfo.isSupported && rawInfo.cameraId != null && matchingIds.contains(rawInfo.cameraId)) {
+                rawInfo.cameraId
+            } else {
+                matchingIds.firstOrNull { id ->
+                    val chars = runCatching { manager.getCameraCharacteristics(id) }.getOrNull()
+                    val caps = chars?.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) ?: IntArray(0)
+                    caps.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_BACKWARD_COMPATIBLE)
+                } ?: matchingIds.first()
+            }
 
             val chars = manager.getCameraCharacteristics(camId)
             val hwLevel = chars.get(CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL)
@@ -86,8 +107,8 @@ object CameraCapabilities {
 
             val streamMap = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
             val formats = streamMap?.outputFormats ?: IntArray(0)
-            val supportsRawSensor = supportsRawCap && formats.contains(ImageFormat.RAW_SENSOR)
-            val supportsRaw10 = supportsRawCap && formats.contains(ImageFormat.RAW10)
+            val supportsRawSensor = rawInfo.isSupported || (supportsRawCap && formats.contains(ImageFormat.RAW_SENSOR))
+            val supportsRaw10 = formats.contains(ImageFormat.RAW10)
             val supportsYuv420 = formats.contains(ImageFormat.YUV_420_888)
 
             val jpegSizes = streamMap?.getOutputSizes(ImageFormat.JPEG)
@@ -124,7 +145,11 @@ object CameraCapabilities {
                 isoRange = chars.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE),
                 exposureTimeRangeNs = chars.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE),
                 minimumFocusDistance = minFocusDist,
-                maxOutputSizeLabel = maxSizeLabel
+                maxOutputSizeLabel = maxSizeLabel,
+                rawCameraId = rawInfo.cameraId,
+                rawSizeLabel = if (rawInfo.isSupported) "${rawInfo.width}×${rawInfo.height}" else "—",
+                rawDiagnosis = rawInfo.statusLabel,
+                physicalRawIds = rawInfo.discoveredRawIds
             )
         }.getOrNull()
     }
